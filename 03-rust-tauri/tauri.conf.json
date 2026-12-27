@@ -1,0 +1,18 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Popcorn Native Tauri",
+  "version": "0.1.0",
+  "identifier": "com.popcornnative.tauri",
+  "build": {
+    "frontendDist": "../shared-ui"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": false
+  }
+}

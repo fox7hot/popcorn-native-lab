@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Popcorn Native</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <span id="app-name">Popcorn Native</span>
+      <span id="engine-badge" class="badge">loading</span>
+    </div>
+
+    <nav class="tabs">
+      <button class="tab active" data-tab="movies">Movies</button>
+      <button class="tab" data-tab="series">Series</button>
+      <button class="tab" data-tab="anime">Anime</button>
+      <button class="tab" data-tab="bookmarks">Bookmarks</button>
+      <button class="tab" data-tab="watched">Watched</button>
+      <button class="tab" data-tab="torrents">Torrents</button>
+    </nav>
+
+    <div class="controls">
+      <select id="sort-select" title="Sort">
+        <option value="trending">Trending</option>
+        <option value="popularity">Popularity</option>
+        <option value="latest">Latest</option>
+        <option value="rating">Top Rated</option>
+      </select>
+      <form id="catalog-search-form" class="pill-form">
+        <input id="catalog-search" type="text" placeholder="Search catalog..." autocomplete="off">
+      </form>
+      <form id="torrent-search-form" class="pill-form torrent-pill">
+        <span class="magnet-glyph" title="Direct Torrent Search">&#x1F9F2;</span>
+        <input id="torrent-search" type="text" placeholder="Torrents..." autocomplete="off">
+      </form>
+      <button id="settings-btn" class="icon-btn" title="Settings">&#9881;</button>
+    </div>
+  </header>
+
+  <main>
+    <div id="status-banner" class="banner hidden"></div>
+    <div id="grid-view" class="poster-grid"></div>
+
+    <section id="torrent-view" class="hidden">
+      <div class="torrent-toolbar">
+        <select id="torrent-category">
+          <option value="All">All</option>
+          <option value="Movies">Movies</option>
+          <option value="Series">Series</option>
+          <option value="Anime">Anime</option>
+        </select>
+        <input id="torrent-page-input" type="text" placeholder="Search apibay / yts.pw / subsplease or paste magnet:..." autocomplete="off">
+        <button id="torrent-page-search-btn" class="btn primary">Search</button>
+        <button id="torrent-play-magnet-btn" class="btn">Play Magnet</button>
+        <select id="torrent-player-select" title="Player"></select>
+      </div>
+      <div id="torrent-results" class="torrent-table"></div>
+    </section>
+
+    <div id="load-more-wrap" class="load-more-wrap hidden">
+      <button id="load-more-btn" class="btn">Load More</button>
+    </div>
+  </main>
+
+  <!-- Detail Modal -->
+  <div id="detail-modal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-card">
+      <button class="modal-close" id="detail-close">&times;</button>
+      <div id="detail-hero" class="detail-hero"></div>
+      <div class="detail-body">
+        <img id="detail-poster" class="detail-poster" alt="">
+        <div class="detail-info">
+          <h2 id="detail-title"></h2>
+          <div id="detail-meta" class="meta-row"></div>
+          <p id="detail-overview" class="overview"></p>
+
+          <div class="action-row">
+            <select id="player-select" title="Choose video player"></select>
+            <select id="quality-select" title="Choose quality"></select>
+            <button id="watch-btn" class="btn primary">Watch Now</button>
+            <button id="bookmark-btn" class="btn">Bookmark</button>
+            <button id="watched-btn" class="btn">Mark Watched</button>
+            <button id="more-torrents-btn" class="btn ghost">More Streams</button>
+          </div>
+
+          <div id="series-picker" class="series-picker hidden">
+            <div class="season-row">
+              <label for="season-select">Season</label>
+              <select id="season-select"></select>
+            </div>
+            <div id="episode-list" class="episode-list"></div>
+          </div>
+
+          <div id="more-streams" class="torrent-table compact hidden"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Internal Video Player Overlay -->
+  <div id="player-overlay" class="player-overlay hidden">
+    <div class="player-topbar">
+      <div id="player-title" class="player-title">Now Playing</div>
+      <div class="player-actions">
+        <button id="player-open-vlc" class="btn">Open in External Player</button>
+        <button id="player-close" class="btn danger">Stop &amp; Close</button>
+      </div>
+    </div>
+    <video id="internal-video" controls autoplay playsinline></video>
+    <div id="player-hint" class="player-hint">
+      If a 4K/HEVC/AC3 stream has no video or audio in the built-in player, click <b>Open in External Player</b> (VLC/mpv).
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="settings-modal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-card small">
+      <button class="modal-close" id="settings-close">&times;</button>
+      <div class="settings-body">
+        <h2>Settings</h2>
+        <label>Default Player
+          <select id="set-default-player"></select>
+        </label>
+        <label>Custom Player Executable Path (optional)
+          <input id="set-custom-player" type="text" placeholder="C:\Program Files\mpv\mpv.exe">
+        </label>
+        <label>TMDB v3 API Key (blank = auto-detect from env / Popcorn Time)
+          <input id="set-tmdb-key" type="text" placeholder="Auto-detect">
+        </label>
+        <label>Torrentio Endpoint
+          <input id="set-torrentio" type="text" placeholder="https://torrentio.strem.fun/">
+        </label>
+        <label>Temp Download Folder (blank = system temp)
+          <input id="set-download-dir" type="text" placeholder="Default temp folder">
+        </label>
+        <div class="action-row">
+          <button id="settings-save-btn" class="btn primary">Save Settings</button>
+          <span id="settings-msg" class="muted"></span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Live Stream Status Bar -->
+  <div id="stream-bar" class="stream-bar hidden">
+    <div class="stream-info">
+      <strong id="stream-title">Buffering...</strong>
+      <span id="stream-stats" class="muted">Connecting to peers...</span>
+    </div>
+    <div class="stream-progress-wrap">
+      <div id="stream-progress" class="stream-progress"></div>
+    </div>
+    <div class="stream-buttons">
+      <button id="stream-show-internal" class="btn small hidden">Show Player</button>
+      <button id="stream-open-ext" class="btn small">Open External</button>
+      <button id="stream-stop" class="btn small danger">Stop</button>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

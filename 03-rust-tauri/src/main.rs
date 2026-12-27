@@ -1,0 +1,528 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use axum::{
+    Json, Router,
+    extract::State,
+    http::{StatusCode, header},
+    response::IntoResponse,
+    routing::{get, post},
+};
+use librqbit::api::{Api, TorrentIdOrHash};
+use librqbit::http_api::{HttpApi, HttpApiOptions};
+use librqbit::{AddTorrent, AddTorrentOptions, Session};
+use librqbit_dualstack_sockets::TcpListener as RqTcpListener;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use tauri::{WebviewUrl, WebviewWindowBuilder};
+use tokio::sync::Mutex;
+
+const INDEX_HTML: &str = include_str!("../../shared-ui/index.html");
+const STYLES_CSS: &str = include_str!("../../shared-ui/styles.css");
+const APP_JS: &str = include_str!("../../shared-ui/app.js");
+
+const APP_NAME: &str = "Popcorn Native (Rust + Tauri v2)";
+const VIDEO_EXTS: &[&str] = &[".mkv", ".mp4", ".m4v", ".avi", ".mov", ".wmv", ".webm"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Settings {
+    #[serde(default)]
+    tmdb_key: String,
+    #[serde(default = "default_torrentio")]
+    torrentio_base: String,
+    #[serde(default = "default_player")]
+    default_player: String,
+    #[serde(default)]
+    custom_player_path: String,
+    #[serde(default)]
+    download_dir: String,
+}
+
+fn default_torrentio() -> String {
+    "https://torrentio.strem.fun/".to_string()
+}
+
+fn default_player() -> String {
+    "internal".to_string()
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            tmdb_key: String::new(),
+            torrentio_base: default_torrentio(),
+            default_player: default_player(),
+            custom_player_path: String::new(),
+            download_dir: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct UserState {
+    #[serde(default)]
+    bookmarks: Vec<Value>,
+    #[serde(default)]
+    watched: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PlayerInfo {
+    id: String,
+    name: String,
+    path: String,
+}
+
+#[derive(Default)]
+struct EngineInner {
+    rqbit_api: Option<Api>,
+    rqbit_port: u16,
+    active_id: Option<usize>,
+    active_file_idx: usize,
+    active_title: String,
+    active_magnet: String,
+    active_stream_url: String,
+}
+
+struct AppState {
+    engine: Mutex<EngineInner>,
+}
+
+fn data_dir() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".to_string());
+    let dir = PathBuf::from(base).join("PopcornNative").join("rust-tauri");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn autodetect_tmdb_key() -> String {
+    if let Ok(k) = std::env::var("TMDB_API_KEY") {
+        let trimmed = k.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let p = PathBuf::from(local)
+            .join("Popcorn-Time")
+            .join("src")
+            .join("app")
+            .join("settings.js");
+        if let Ok(txt) = std::fs::read_to_string(p) {
+            // Simple parser matching: tmdb: { ... api_key: '...' }
+            if let Some(pos) = txt.find("tmdb") {
+                let tail = &txt[pos..];
+                if let Some(ak) = tail.find("api_key") {
+                    let after = &tail[ak + 7..];
+                    for quote in ['\'', '"'] {
+                        if let Some(s) = after.find(quote) {
+                            let rest = &after[s + 1..];
+                            if let Some(e) = rest.find(quote) {
+                                let candidate = &rest[..e];
+                                if candidate.len() >= 16 && candidate.chars().all(|c| c.is_ascii_hexdigit()) {
+                                    return candidate.to_string();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn load_settings() -> Settings {
+    let path = data_dir().join("settings.json");
+    let mut s = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Settings>(&t).ok())
+        .unwrap_or_default();
+    if s.torrentio_base.trim().is_empty() {
+        s.torrentio_base = default_torrentio();
+    }
+    if s.default_player.trim().is_empty() {
+        s.default_player = default_player();
+    }
+    if s.tmdb_key.trim().is_empty() {
+        s.tmdb_key = autodetect_tmdb_key();
+    }
+    s
+}
+
+fn save_settings(s: &Settings) {
+    if let Ok(json) = serde_json::to_string_pretty(s) {
+        let _ = std::fs::write(data_dir().join("settings.json"), json);
+    }
+}
+
+fn load_user_state() -> UserState {
+    std::fs::read_to_string(data_dir().join("state.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<UserState>(&t).ok())
+        .unwrap_or_default()
+}
+
+fn save_user_state(st: &UserState) {
+    if let Ok(json) = serde_json::to_string_pretty(st) {
+        let _ = std::fs::write(data_dir().join("state.json"), json);
+    }
+}
+
+fn detect_players(settings: &Settings) -> Vec<PlayerInfo> {
+    let mut out = vec![PlayerInfo {
+        id: "internal".into(),
+        name: "Internal Player (HTML5)".into(),
+        path: String::new(),
+    }];
+    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+    let pf86 = std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into());
+    let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+
+    let candidates: Vec<(&str, &str, Vec<PathBuf>)> = vec![
+        ("vlc", "VLC", vec![
+            PathBuf::from(&pf).join(r"VideoLAN\VLC\vlc.exe"),
+            PathBuf::from(&pf86).join(r"VideoLAN\VLC\vlc.exe"),
+        ]),
+        ("mpv", "mpv", vec![
+            PathBuf::from(&pf).join(r"mpv\mpv.exe"),
+            PathBuf::from(&pf).join(r"mpv-player\mpv.exe"),
+            PathBuf::from(&local).join(r"Programs\mpv\mpv.exe"),
+        ]),
+        ("mpvnet", "mpv.net", vec![
+            PathBuf::from(&pf).join(r"mpv.net\mpvnet.exe"),
+            PathBuf::from(&local).join(r"Programs\mpv.net\mpvnet.exe"),
+        ]),
+        ("mpc-hc", "MPC-HC", vec![
+            PathBuf::from(&pf).join(r"MPC-HC\mpc-hc64.exe"),
+            PathBuf::from(&pf).join(r"K-Lite Codec Pack\MPC-HC64\mpc-hc64.exe"),
+            PathBuf::from(&pf86).join(r"MPC-HC\mpc-hc.exe"),
+        ]),
+        ("mpc-be", "MPC-BE", vec![
+            PathBuf::from(&pf).join(r"MPC-BE x64\mpc-be64.exe"),
+            PathBuf::from(&pf86).join(r"MPC-BE\mpc-be.exe"),
+        ]),
+        ("potplayer", "PotPlayer", vec![
+            PathBuf::from(&pf).join(r"DAUM\PotPlayer\PotPlayerMini64.exe"),
+        ]),
+    ];
+
+    for (id, name, paths) in candidates {
+        if let Some(found) = paths.into_iter().find(|p| p.is_file()) {
+            out.push(PlayerInfo {
+                id: id.into(),
+                name: name.into(),
+                path: found.to_string_lossy().into_owned(),
+            });
+        }
+    }
+    if !settings.custom_player_path.trim().is_empty() {
+        let cp = Path::new(settings.custom_player_path.trim());
+        if cp.is_file() {
+            let fname = cp.file_name().and_then(|s| s.to_str()).unwrap_or("custom");
+            out.push(PlayerInfo {
+                id: "custom".into(),
+                name: format!("Custom ({fname})"),
+                path: cp.to_string_lossy().into_owned(),
+            });
+        }
+    }
+    out
+}
+
+fn launch_player(player_id: &str, url: &str, title: &str, settings: &Settings) -> bool {
+    for p in detect_players(settings) {
+        if p.id == player_id && !p.path.is_empty() {
+            let mut cmd = Command::new(&p.path);
+            if player_id == "vlc" {
+                cmd.args(["--no-video-title-show", &format!("--meta-title={title}"), url]);
+            } else if player_id == "mpv" || player_id == "mpvnet" {
+                cmd.args([&format!("--force-media-title={title}"), url]);
+            } else {
+                cmd.arg(url);
+            }
+            return cmd.spawn().is_ok();
+        }
+    }
+    false
+}
+
+async fn ensure_rqbit(inner: &mut EngineInner, download_dir: &str) -> Result<(Api, u16), String> {
+    if let Some(api) = &inner.rqbit_api {
+        return Ok((api.clone(), inner.rqbit_port));
+    }
+    let out_dir = if download_dir.trim().is_empty() {
+        std::env::temp_dir().join("PopcornNativeTauriStream")
+    } else {
+        PathBuf::from(download_dir.trim())
+    };
+    let _ = std::fs::create_dir_all(&out_dir);
+
+    let session = Session::new(out_dir)
+        .await
+        .map_err(|e| format!("Failed to start librqbit session: {e}"))?;
+    let api = Api::new(session, None);
+    let http_api = HttpApi::new(
+        api.clone(),
+        Some(HttpApiOptions {
+            allow_create: true,
+            ..Default::default()
+        }),
+    );
+    let listener = RqTcpListener::bind_tcp("127.0.0.1:0".parse().unwrap(), Default::default())
+        .map_err(|e| format!("Failed to bind librqbit HTTP server: {e}"))?;
+    let port = listener.bind_addr().port();
+    tokio::spawn(async move {
+        let _ = http_api.make_http_api_and_run(listener, None).await;
+    });
+
+    inner.rqbit_api = Some(api.clone());
+    inner.rqbit_port = port;
+    Ok((api, port))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlayReq {
+    magnet: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    preferred_file: String,
+    #[serde(default = "default_player")]
+    player: String,
+}
+
+async fn h_health() -> impl IntoResponse {
+    Json(json!({ "ok": true, "appName": APP_NAME, "engine": "librqbit 9" }))
+}
+
+async fn h_get_settings() -> impl IntoResponse {
+    Json(load_settings())
+}
+
+async fn h_post_settings(Json(s): Json<Settings>) -> impl IntoResponse {
+    save_settings(&s);
+    Json(load_settings())
+}
+
+async fn h_players() -> impl IntoResponse {
+    Json(json!({ "players": detect_players(&load_settings()) }))
+}
+
+async fn h_get_state() -> impl IntoResponse {
+    Json(load_user_state())
+}
+
+async fn h_post_state(Json(st): Json<UserState>) -> impl IntoResponse {
+    save_user_state(&st);
+    Json(st)
+}
+
+async fn h_stop(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let mut inner = state.engine.lock().await;
+    if let (Some(api), Some(id)) = (inner.rqbit_api.clone(), inner.active_id.take()) {
+        let _ = api.api_torrent_action_delete(TorrentIdOrHash::Id(id)).await;
+    }
+    inner.active_magnet.clear();
+    inner.active_stream_url.clear();
+    Json(json!({ "ok": true }))
+}
+
+async fn h_stream_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let inner = state.engine.lock().await;
+    let (Some(api), Some(id)) = (inner.rqbit_api.clone(), inner.active_id) else {
+        return Json(json!({ "active": false, "status": "Idle", "progress": 0, "downloadRate": 0, "peers": 0 }));
+    };
+    let title = inner.active_title.clone();
+    drop(inner);
+
+    match api.api_stats_v1(TorrentIdOrHash::Id(id)) {
+        Ok(stats) => {
+            let v = serde_json::to_value(stats).unwrap_or(Value::Null);
+            let prog = v.get("progress_bytes").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let total = v.get("total_bytes").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let pct = if total > 0.0 { (prog / total) * 100.0 } else { 0.0 };
+            let mbps = v
+                .pointer("/live/download_speed/mbps")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.0);
+            let peers = v
+                .pointer("/live/snapshot/peer_stats/live")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            Json(json!({
+                "active": true,
+                "status": if pct > 2.0 { "Streaming" } else { "Buffering..." },
+                "progress": pct,
+                "downloadRate": (mbps * 125_000.0) as u64,
+                "peers": peers,
+                "title": title
+            }))
+        }
+        Err(_) => Json(json!({ "active": false, "status": "Idle", "progress": 0, "downloadRate": 0, "peers": 0 })),
+    }
+}
+
+async fn h_play(State(state): State<Arc<AppState>>, Json(req): Json<PlayReq>) -> impl IntoResponse {
+    if req.magnet.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, "missing magnet").into_response();
+    }
+    let settings = load_settings();
+    let mut inner = state.engine.lock().await;
+
+    if req.player != "internal"
+        && inner.active_id.is_some()
+        && !inner.active_stream_url.is_empty()
+        && inner.active_magnet == req.magnet.trim()
+    {
+        let stream_url = inner.active_stream_url.clone();
+        drop(inner);
+        if !launch_player(&req.player, &stream_url, &req.title, &settings) {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("Player '{}' not found", req.player),
+            )
+                .into_response();
+        }
+        return Json(json!({
+            "ok": true,
+            "streamUrl": stream_url,
+            "player": req.player
+        }))
+        .into_response();
+    }
+
+    if let (Some(api), Some(old_id)) = (inner.rqbit_api.clone(), inner.active_id.take()) {
+        let _ = api.api_torrent_action_delete(TorrentIdOrHash::Id(old_id)).await;
+    }
+    inner.active_magnet.clear();
+    inner.active_stream_url.clear();
+
+    let (api, rq_port) = match ensure_rqbit(&mut inner, &settings.download_dir).await {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+
+    let added = match api
+        .api_add_torrent(
+            AddTorrent::from_url(req.magnet.trim()),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                ..Default::default()
+            }),
+        )
+        .await
+    {
+        Ok(a) => a,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("add_torrent failed: {e}")).into_response(),
+    };
+
+    let Some(id) = added.id else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "torrent id missing").into_response();
+    };
+
+    let files = added.details.files.unwrap_or_default();
+    let pref = req.preferred_file.replace('\\', "/").to_lowercase();
+    let mut chosen_idx = 0usize;
+    let mut best_len = 0u64;
+    let mut matched = false;
+    for (i, f) in files.iter().enumerate() {
+        let name_norm = f.name.replace('\\', "/").to_lowercase();
+        if !pref.is_empty() && name_norm.ends_with(&pref) {
+            chosen_idx = i;
+            matched = true;
+            break;
+        }
+        if VIDEO_EXTS.iter().any(|e| name_norm.ends_with(e)) && f.length > best_len {
+            chosen_idx = i;
+            best_len = f.length;
+        }
+    }
+    if !matched && best_len == 0 {
+        for (i, f) in files.iter().enumerate() {
+            if f.length > best_len {
+                chosen_idx = i;
+                best_len = f.length;
+            }
+        }
+    }
+
+    let mut only = HashSet::new();
+    only.insert(chosen_idx);
+    let _ = api.api_torrent_action_update_only_files(TorrentIdOrHash::Id(id), &only).await;
+
+    let stream_url = format!("http://127.0.0.1:{rq_port}/torrents/{id}/stream/{chosen_idx}");
+    inner.active_id = Some(id);
+    inner.active_file_idx = chosen_idx;
+    inner.active_title = req.title.clone();
+    inner.active_magnet = req.magnet.trim().to_string();
+    inner.active_stream_url = stream_url.clone();
+    drop(inner);
+    if req.player != "internal" {
+        if !launch_player(&req.player, &stream_url, &req.title, &settings) {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("Player '{}' not found", req.player),
+            )
+                .into_response();
+        }
+    }
+
+    Json(json!({
+        "ok": true,
+        "streamUrl": stream_url,
+        "player": req.player
+    }))
+    .into_response()
+}
+
+fn main() {
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let state = Arc::new(AppState {
+        engine: Mutex::new(EngineInner::default()),
+    });
+
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .expect("bind local ui server");
+    let ui_port = listener.local_addr().expect("local addr").port();
+
+    let app_router = Router::new()
+        .route("/", get(|| async { ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], INDEX_HTML) }))
+        .route("/styles.css", get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], STYLES_CSS) }))
+        .route("/app.js", get(|| async { ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], APP_JS) }))
+        .route("/api/health", get(h_health))
+        .route("/api/settings", get(h_get_settings).post(h_post_settings))
+        .route("/api/players", get(h_players))
+        .route("/api/state", get(h_get_state).post(h_post_state))
+        .route("/api/play", post(h_play))
+        .route("/api/stop", post(h_stop))
+        .route("/api/stream-status", get(h_stream_status))
+        .with_state(state);
+
+    let _server_guard = rt.enter();
+    rt.spawn(async move {
+        let _ = axum::serve(listener, app_router).await;
+    });
+
+    let target_url = format!("http://127.0.0.1:{ui_port}/");
+    tauri::Builder::default()
+        .setup(move |app| {
+            let url = target_url.parse().unwrap();
+            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+                .title(APP_NAME)
+                .inner_size(1280.0, 780.0)
+                .min_inner_size(900.0, 560.0)
+                .build()?;
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("error running tauri application");
+}

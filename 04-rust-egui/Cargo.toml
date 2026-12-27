@@ -1,0 +1,16 @@
+[package]
+name = "popcorn-native-egui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = "0.31"
+egui = "0.31"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+reqwest = { version = "0.12", features = ["json", "default-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+urlencoding = "2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+librqbit = { version = "9", features = ["http-api"] }
+librqbit-dualstack-sockets = { version = "0.7", features = ["axum"] }

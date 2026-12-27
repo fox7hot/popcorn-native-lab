@@ -1,0 +1,9 @@
+{
+  "name": "popcorn-native-go",
+  "outputfilename": "popcorn-native-go",
+  "frontend:install": "",
+  "frontend:build": "",
+  "frontend:dev": "",
+  "wailsjsdir": "./boot",
+  "version": "2"
+}

@@ -1,0 +1,29 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+dist/
+build/
+*.spec
+
+# Go / Wails
+02-go-wails/build/bin/
+02-go-wails/ui/*
+!02-go-wails/ui/.keep
+
+# Rust
+target/
+
+# Android
+05-android-apk/.gradle/
+05-android-apk/build/
+05-android-apk/app/build/
+05-android-apk/local.properties
+05-android-apk/app/src/main/assets/shared-ui/*
+!05-android-apk/app/src/main/assets/shared-ui/.keep
+
+# OS / local state
+.DS_Store
+Thumbs.db
+settings.json
+state.json

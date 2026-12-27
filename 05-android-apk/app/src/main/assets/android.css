@@ -1,0 +1,142 @@
+/* Mobile Phone & Android TV responsive layer loaded on top of shared-ui/styles.css */
+
+/* Crisp focus indicator for D-pad / TV remotes and keyboards */
+:focus {
+  outline: 3px solid #60a5fa !important;
+  outline-offset: 2px;
+}
+
+.card:focus,
+.card.tv-focused {
+  transform: scale(1.045);
+  border-color: #60a5fa !important;
+  box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.55), 0 12px 28px rgba(0, 0, 0, 0.55);
+  z-index: 4;
+}
+
+.tab:focus,
+.btn:focus,
+.ep-row:focus,
+.t-row:focus,
+select:focus,
+input:focus {
+  box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.45);
+}
+
+/* Android Phone (narrow portrait viewport) */
+@media (max-width: 760px) {
+  .topbar {
+    gap: 8px;
+    padding: 8px 10px;
+  }
+  .brand {
+    width: 100%;
+    font-size: 14px;
+  }
+  .tabs {
+    width: 100%;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    padding-bottom: 2px;
+  }
+  .tab {
+    flex-shrink: 0;
+    padding: 7px 11px;
+    font-size: 12.5px;
+  }
+  .controls {
+    width: 100%;
+    margin-left: 0;
+    gap: 6px;
+  }
+  .pill-form {
+    flex: 1;
+    min-width: 118px;
+    padding: 0 8px;
+  }
+  .pill-form input,
+  .torrent-pill input {
+    width: 100%;
+    min-width: 0;
+    font-size: 13px;
+  }
+  main {
+    padding: 12px 10px 92px;
+  }
+  .poster-grid {
+    grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+    gap: 10px;
+  }
+  .card-title { font-size: 12px; }
+  .detail-hero { height: 150px; }
+  .detail-body {
+    flex-direction: column;
+    align-items: center;
+    padding: 0 14px 20px;
+    margin-top: -64px;
+  }
+  .detail-poster {
+    width: 132px;
+    height: 198px;
+  }
+  .detail-info {
+    width: 100%;
+  }
+  .detail-info h2 {
+    font-size: 20px;
+    text-align: center;
+  }
+  .meta-row { text-align: center; }
+  .t-row {
+    grid-template-columns: 1fr auto;
+    gap: 6px;
+    font-size: 12px;
+  }
+  .stream-bar {
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 10px;
+  }
+  .stream-info {
+    min-width: 100%;
+    max-width: 100%;
+  }
+}
+
+/* Android TV / Google TV (10-foot viewing distance) */
+body.tv-mode {
+  font-size: 17px;
+}
+body.tv-mode .topbar {
+  padding: 14px 36px;
+  gap: 14px;
+}
+body.tv-mode .brand { font-size: 20px; }
+body.tv-mode .tab {
+  font-size: 16px;
+  padding: 9px 16px;
+}
+body.tv-mode main {
+  padding: 20px 36px 96px;
+}
+body.tv-mode .poster-grid {
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 22px;
+}
+body.tv-mode .card-title { font-size: 16px; }
+body.tv-mode .card-sub { font-size: 13px; }
+body.tv-mode .btn,
+body.tv-mode select,
+body.tv-mode input[type="text"] {
+  font-size: 15.5px;
+  padding: 9px 15px;
+}
+body.tv-mode .modal-card {
+  width: min(1160px, 94vw);
+}
+body.tv-mode .ep-row,
+body.tv-mode .t-row {
+  font-size: 15.5px;
+  padding: 11px 14px;
+}
