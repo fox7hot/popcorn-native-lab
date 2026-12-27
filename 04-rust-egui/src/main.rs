@@ -1,6 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use eframe::egui::{self, CentralPanel, Color32, ColorImage, RichText, ScrollArea, TextureHandle, TopBottomPanel, Vec2};
+use eframe::egui::{
+    self, Align, Align2, CentralPanel, Color32, ColorImage, CornerRadius, FontId, Frame, Layout,
+    Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextureHandle,
+    TopBottomPanel, Vec2,
+};
 use librqbit::api::{Api, TorrentIdOrHash};
 use librqbit::http_api::{HttpApi, HttpApiOptions};
 use librqbit::{AddTorrent, AddTorrentOptions, Session};
@@ -10,13 +14,33 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
+
+// Popcorn Time Official Dark palette (from Official_-_Dark_theme.css)
+const PT_BG: Color32 = Color32::from_rgb(23, 24, 27); // #17181b
+const PT_HEADER: Color32 = Color32::from_rgb(19, 20, 24); // #131418
+const PT_SURFACE: Color32 = Color32::from_rgb(30, 32, 39); // #1e2027
+const PT_SURFACE_HOVER: Color32 = Color32::from_rgb(11, 19, 31); // #0b131f
+const PT_INPUT: Color32 = Color32::from_rgb(15, 16, 20); // #0f1014
+const PT_BORDER: Color32 = Color32::from_rgb(44, 48, 58);
+const PT_BLUE: Color32 = Color32::from_rgb(45, 114, 217); // #2d72d9
+const PT_BLUE_HOVER: Color32 = Color32::from_rgb(64, 132, 232);
+const PT_TEXT: Color32 = Color32::from_rgb(245, 246, 248);
+const PT_MUTED: Color32 = Color32::from_rgb(163, 165, 167); // #a3a5a7
+const PT_SUBTEXT: Color32 = Color32::from_rgb(195, 197, 199); // #c3c5c7
+const PT_GREEN: Color32 = Color32::from_rgb(92, 184, 92); // #5cb85c
+const PT_RED: Color32 = Color32::from_rgb(217, 83, 79);
+const PT_GOLD: Color32 = Color32::from_rgb(251, 191, 36);
 
 const TMDB_BASE: &str = "https://api.themoviedb.org/3";
-const TMDB_IMG: &str = "https://image.tmdb.org/t/p/w342";
+const TMDB_IMG_POSTER: &str = "https://image.tmdb.org/t/p/w342";
+const TMDB_IMG_BACKDROP: &str = "https://image.tmdb.org/t/p/w780";
 const CINEMETA_BASE: &str = "https://v3-cinemeta.strem.io";
+const PREBUFFER_TARGET_BYTES: u64 = 2 * 1024 * 1024; // 2 MB sequential head buffer
 const VIDEO_EXTS: &[&str] = &[".mkv", ".mp4", ".m4v", ".avi", ".mov", ".wmv", ".webm"];
 const DEFAULT_TRACKERS: &[&str] = &[
     "udp://tracker.opentrackr.org:1337/announce",
@@ -66,6 +90,8 @@ struct MediaItem {
     year: String,
     rating: f32,
     poster: String,
+    #[serde(default)]
+    backdrop: String,
     overview: String,
 }
 
@@ -106,7 +132,7 @@ struct Settings {
     tmdb_key: String,
     #[serde(default = "default_torrentio")]
     torrentio_base: String,
-    #[serde(default)]
+    #[serde(default = "default_player")]
     default_player: String,
     #[serde(default)]
     custom_player_path: String,
@@ -118,12 +144,16 @@ fn default_torrentio() -> String {
     "https://torrentio.strem.fun/".to_string()
 }
 
+fn default_player() -> String {
+    "vlc".to_string()
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
             tmdb_key: String::new(),
             torrentio_base: default_torrentio(),
-            default_player: "vlc".to_string(),
+            default_player: default_player(),
             custom_player_path: String::new(),
             download_dir: String::new(),
         }
@@ -148,9 +178,11 @@ struct PlayerInfo {
 #[derive(Debug, Clone, Default)]
 struct ActiveStream {
     active: bool,
+    buffering: bool,
     title: String,
     status: String,
     progress: f32,
+    buffer_pct: f32,
     speed_bps: u64,
     peers: u64,
     stream_url: String,
@@ -158,12 +190,21 @@ struct ActiveStream {
 
 enum AppEvent {
     CatalogLoaded { items: Vec<MediaItem>, err: Option<String> },
-    PosterLoaded { url: String, img: ColorImage },
-    DetailReady { item_key: String, imdb_id: String, episodes: Vec<EpisodeItem>, streams: Vec<StreamEntry>, err: Option<String> },
+    ImageLoaded { url: String, img: ColorImage },
+    DetailReady {
+        item_key: String,
+        imdb_id: String,
+        episodes: Vec<EpisodeItem>,
+        streams: Vec<StreamEntry>,
+        err: Option<String>,
+    },
     EpisodeStreams { streams: Vec<StreamEntry> },
     TorrentResults { entries: Vec<StreamEntry>, err: Option<String> },
-    StreamStarted { url: String, title: String, torrent_id: usize, rq_port: u16, err: Option<String> },
-    StreamStats { progress: f32, speed_bps: u64, peers: u64, active: bool },
+    StreamAttached { stream_id: u64, torrent_id: usize, url: String },
+    StreamBufferProgress { stream_id: u64, got: u64, target: u64 },
+    StreamReady { stream_id: u64, url: String, title: String, torrent_id: usize },
+    StreamError { stream_id: u64, err: String },
+    StreamStats { progress: f32, speed_bps: u64, peers: u64 },
 }
 
 fn data_dir() -> PathBuf {
@@ -213,6 +254,9 @@ fn load_settings() -> Settings {
         .unwrap_or_default();
     if s.torrentio_base.trim().is_empty() {
         s.torrentio_base = default_torrentio();
+    }
+    if s.default_player.trim().is_empty() {
+        s.default_player = default_player();
     }
     if s.tmdb_key.trim().is_empty() {
         s.tmdb_key = autodetect_tmdb_key();
@@ -314,9 +358,20 @@ fn launch_player(player_id: &str, url: &str, title: &str, settings: &Settings) {
     if let Some(p) = chosen {
         let mut cmd = Command::new(&p.path);
         if p.id == "vlc" {
-            cmd.args(["--no-video-title-show", &format!("--meta-title={title}"), url]);
+            cmd.args([
+                "--no-video-title-show",
+                "--network-caching=3000",
+                "--file-caching=3000",
+                &format!("--meta-title={title}"),
+                url,
+            ]);
         } else if p.id == "mpv" || p.id == "mpvnet" {
-            cmd.args([&format!("--force-media-title={title}"), url]);
+            cmd.args([
+                "--cache=yes",
+                "--demuxer-readahead-secs=30",
+                &format!("--force-media-title={title}"),
+                url,
+            ]);
         } else {
             cmd.arg(url);
         }
@@ -328,7 +383,7 @@ fn launch_player(player_id: &str, url: &str, title: &str, settings: &Settings) {
 
 fn format_bytes(bytes: u64) -> String {
     if bytes == 0 {
-        return String::new();
+        return "0 B".into();
     }
     let b = bytes as f64;
     if b >= 1_073_741_824.0 {
@@ -340,12 +395,43 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+fn uv_cover(img_size: Vec2, target_size: Vec2) -> Rect {
+    if img_size.x <= 0.0 || img_size.y <= 0.0 || target_size.x <= 0.0 || target_size.y <= 0.0 {
+        return Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    }
+    let img_ar = img_size.x / img_size.y;
+    let tgt_ar = target_size.x / target_size.y;
+    if img_ar > tgt_ar {
+        let w = tgt_ar / img_ar;
+        let x0 = (1.0 - w) * 0.5;
+        Rect::from_min_max(Pos2::new(x0, 0.0), Pos2::new(x0 + w, 1.0))
+    } else {
+        let h = img_ar / tgt_ar;
+        let y0 = (1.0 - h) * 0.5;
+        Rect::from_min_max(Pos2::new(0.0, y0), Pos2::new(1.0, y0 + h))
+    }
+}
+
+fn paint_vertical_gradient(painter: &egui::Painter, rect: Rect, top: Color32, bottom: Color32) {
+    let mut mesh = egui::Mesh::default();
+    let idx = mesh.vertices.len() as u32;
+    mesh.vertices.push(egui::epaint::Vertex { pos: rect.left_top(), uv: egui::epaint::WHITE_UV, color: top });
+    mesh.vertices.push(egui::epaint::Vertex { pos: rect.right_top(), uv: egui::epaint::WHITE_UV, color: top });
+    mesh.vertices.push(egui::epaint::Vertex { pos: rect.right_bottom(), uv: egui::epaint::WHITE_UV, color: bottom });
+    mesh.vertices.push(egui::epaint::Vertex { pos: rect.left_bottom(), uv: egui::epaint::WHITE_UV, color: bottom });
+    mesh.indices.extend_from_slice(&[idx, idx + 1, idx + 2, idx, idx + 2, idx + 3]);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 fn build_magnet(hash: &str, name: &str, sources: &[String]) -> String {
     let mut trs: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut push = |t: &str| {
         let clean = t.strip_prefix("tracker:").unwrap_or(t).trim();
-        if (clean.starts_with("udp://") || clean.starts_with("http://") || clean.starts_with("https://") || clean.starts_with("wss://"))
+        if (clean.starts_with("udp://")
+            || clean.starts_with("http://")
+            || clean.starts_with("https://")
+            || clean.starts_with("wss://"))
             && trs.len() < 16
             && seen.insert(clean.to_string())
         {
@@ -501,7 +587,6 @@ fn parse_torrentio_value(v: &Value, is_anime: bool) -> Vec<StreamEntry> {
 }
 
 fn parse_today_ymd() -> String {
-    // Lightweight date using std::time (UTC)
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -517,7 +602,6 @@ fn date_offset_ymd(offset_days: i64) -> String {
     civil_from_days((secs / 86_400) + offset_days)
 }
 
-// Howard Hinnant's civil-from-days algorithm
 fn civil_from_days(z: i64) -> String {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -532,12 +616,61 @@ fn civil_from_days(z: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+fn apply_popcorn_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = PT_BG;
+    visuals.window_fill = Color32::from_rgb(28, 30, 36);
+    visuals.extreme_bg_color = PT_INPUT;
+    visuals.faint_bg_color = PT_SURFACE;
+    visuals.override_text_color = Some(PT_TEXT);
+    visuals.window_corner_radius = CornerRadius::same(10);
+    visuals.menu_corner_radius = CornerRadius::same(6);
+    visuals.window_stroke = Stroke::new(1.0, PT_BORDER);
+    visuals.selection.bg_fill = PT_BLUE;
+    visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+
+    visuals.widgets.noninteractive.bg_fill = PT_SURFACE;
+    visuals.widgets.noninteractive.weak_bg_fill = PT_SURFACE;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, PT_BORDER);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, PT_SUBTEXT);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
+
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(35, 38, 46);
+    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(35, 38, 46);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, PT_BORDER);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, PT_SUBTEXT);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+
+    visuals.widgets.hovered.bg_fill = PT_SURFACE_HOVER;
+    visuals.widgets.hovered.weak_bg_fill = PT_SURFACE_HOVER;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, PT_BLUE);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+
+    visuals.widgets.active.bg_fill = PT_BLUE;
+    visuals.widgets.active.weak_bg_fill = PT_BLUE;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, PT_BLUE_HOVER);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.active.corner_radius = CornerRadius::same(6);
+
+    ctx.set_visuals(visuals);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+    style.spacing.button_padding = Vec2::new(12.0, 7.0);
+    style.spacing.window_margin = Margin::same(18);
+    style.spacing.scroll.bar_width = 7.0;
+    style.spacing.scroll.floating = true;
+    ctx.set_style(style);
+}
+
 struct PopcornEguiApp {
     rt: Arc<tokio::runtime::Runtime>,
     http: reqwest::Client,
     tx: Sender<AppEvent>,
     rx: Receiver<AppEvent>,
     rqbit_api: Arc<tokio::sync::Mutex<Option<(Api, u16)>>>,
+    stream_gen: Arc<AtomicU64>,
     active_torrent_id: Option<usize>,
 
     settings: Settings,
@@ -552,14 +685,16 @@ struct PopcornEguiApp {
     status_msg: String,
 
     items: Vec<MediaItem>,
-    posters: HashMap<String, TextureHandle>,
-    poster_requested: HashSet<String>,
+    images: HashMap<String, TextureHandle>,
+    image_requested: HashSet<String>,
 
     selected_item: Option<MediaItem>,
     detail_episodes: Vec<EpisodeItem>,
     detail_selected_season: i32,
     detail_selected_ep: Option<(i32, i32)>,
     detail_streams: Vec<StreamEntry>,
+    detail_selected_stream: usize,
+    detail_show_more: bool,
     detail_loading: bool,
 
     torrent_results: Vec<StreamEntry>,
@@ -572,10 +707,7 @@ struct PopcornEguiApp {
 
 impl PopcornEguiApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = Color32::from_rgb(15, 17, 23);
-        visuals.window_fill = Color32::from_rgb(20, 24, 33);
-        cc.egui_ctx.set_visuals(visuals);
+        apply_popcorn_theme(&cc.egui_ctx);
 
         let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
         let http = reqwest::Client::builder()
@@ -593,6 +725,7 @@ impl PopcornEguiApp {
             tx,
             rx,
             rqbit_api: Arc::new(tokio::sync::Mutex::new(None)),
+            stream_gen: Arc::new(AtomicU64::new(0)),
             active_torrent_id: None,
             settings,
             user_state,
@@ -604,13 +737,15 @@ impl PopcornEguiApp {
             torrent_category: "All".into(),
             status_msg: String::new(),
             items: Vec::new(),
-            posters: HashMap::new(),
-            poster_requested: HashSet::new(),
+            images: HashMap::new(),
+            image_requested: HashSet::new(),
             selected_item: None,
             detail_episodes: Vec::new(),
             detail_selected_season: 1,
             detail_selected_ep: None,
             detail_streams: Vec::new(),
+            detail_selected_stream: 0,
+            detail_show_more: false,
             detail_loading: false,
             torrent_results: Vec::new(),
             torrent_loading: false,
@@ -648,7 +783,7 @@ impl PopcornEguiApp {
             return;
         }
         if self.settings.tmdb_key.trim().is_empty() {
-            self.status_msg = "No TMDB API key found — click Settings to add a free TMDB v3 API key.".into();
+            self.status_msg = "No TMDB API key found — click Settings (⚙) to add a free TMDB v3 API key.".into();
             self.items.clear();
             return;
         }
@@ -722,7 +857,12 @@ impl PopcornEguiApp {
                                 let poster = m
                                     .get("poster_path")
                                     .and_then(|p| p.as_str())
-                                    .map(|p| format!("{TMDB_IMG}{p}"))
+                                    .map(|p| format!("{TMDB_IMG_POSTER}{p}"))
+                                    .unwrap_or_default();
+                                let backdrop = m
+                                    .get("backdrop_path")
+                                    .and_then(|p| p.as_str())
+                                    .map(|p| format!("{TMDB_IMG_BACKDROP}{p}"))
                                     .unwrap_or_default();
                                 let year = m
                                     .get("release_date")
@@ -746,6 +886,7 @@ impl PopcornEguiApp {
                                     year,
                                     rating: m.get("vote_average").and_then(|r| r.as_f64()).unwrap_or(0.0) as f32,
                                     poster,
+                                    backdrop,
                                     overview: m.get("overview").and_then(|o| o.as_str()).unwrap_or("").to_string(),
                                 });
                             }
@@ -764,11 +905,11 @@ impl PopcornEguiApp {
         });
     }
 
-    fn request_poster(&mut self, url: &str, ctx: egui::Context) {
-        if url.is_empty() || self.posters.contains_key(url) || self.poster_requested.contains(url) {
+    fn request_image(&mut self, url: &str, ctx: egui::Context) {
+        if url.is_empty() || self.images.contains_key(url) || self.image_requested.contains(url) {
             return;
         }
-        self.poster_requested.insert(url.to_string());
+        self.image_requested.insert(url.to_string());
         let u = url.to_string();
         let http = self.http.clone();
         let tx = self.tx.clone();
@@ -779,7 +920,7 @@ impl PopcornEguiApp {
                         let rgba = decoded.to_rgba8();
                         let size = [rgba.width() as usize, rgba.height() as usize];
                         let img = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                        let _ = tx.send(AppEvent::PosterLoaded { url: u, img });
+                        let _ = tx.send(AppEvent::ImageLoaded { url: u, img });
                         ctx.request_repaint();
                     }
                 }
@@ -788,6 +929,12 @@ impl PopcornEguiApp {
     }
 
     fn open_detail(&mut self, item: MediaItem, ctx: egui::Context) {
+        if !item.backdrop.is_empty() {
+            self.request_image(&item.backdrop, ctx.clone());
+        }
+        if !item.poster.is_empty() {
+            self.request_image(&item.poster, ctx.clone());
+        }
         let key = item.key();
         let tmdb_key = self.settings.tmdb_key.clone();
         let tor_base = {
@@ -797,6 +944,8 @@ impl PopcornEguiApp {
         self.selected_item = Some(item.clone());
         self.detail_episodes.clear();
         self.detail_streams.clear();
+        self.detail_selected_stream = 0;
+        self.detail_show_more = false;
         self.detail_selected_ep = None;
         self.detail_loading = true;
 
@@ -806,7 +955,11 @@ impl PopcornEguiApp {
             let mut imdb = item.imdb_id.clone();
             if imdb.is_empty() && item.tmdb_id > 0 && !tmdb_key.is_empty() {
                 let kind_seg = if item.kind == "movie" { "movie" } else { "tv" };
-                let u = format!("{TMDB_BASE}/{kind_seg}/{}/external_ids?api_key={}", item.tmdb_id, urlencoding::encode(&tmdb_key));
+                let u = format!(
+                    "{TMDB_BASE}/{kind_seg}/{}/external_ids?api_key={}",
+                    item.tmdb_id,
+                    urlencoding::encode(&tmdb_key)
+                );
                 if let Ok(r) = http.get(&u).send().await {
                     if let Ok(v) = r.json::<Value>().await {
                         imdb = v.get("imdb_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -874,6 +1027,7 @@ impl PopcornEguiApp {
     fn fetch_episode_streams(&mut self, imdb: String, season: i32, episode: i32, is_anime: bool, ctx: egui::Context) {
         self.detail_selected_ep = Some((season, episode));
         self.detail_streams.clear();
+        self.detail_selected_stream = 0;
         self.detail_loading = true;
         let tor_base = {
             let b = self.settings.torrentio_base.trim().to_string();
@@ -902,6 +1056,7 @@ impl PopcornEguiApp {
             self.start_playback(q, "Magnet Stream".into(), String::new(), ctx);
             return;
         }
+        self.selected_item = None;
         self.tab = Tab::Torrents;
         self.torrent_loading = true;
         self.torrent_results.clear();
@@ -979,16 +1134,20 @@ impl PopcornEguiApp {
 
     fn start_playback(&mut self, magnet: String, title: String, preferred_file: String, ctx: egui::Context) {
         self.stop_playback();
+        let my_gen = self.stream_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.active_stream = ActiveStream {
             active: true,
+            buffering: true,
             title: title.clone(),
-            status: "Starting librqbit & fetching metadata...".into(),
+            status: "Connecting to peers & fetching metadata...".into(),
             progress: 0.0,
+            buffer_pct: 0.0,
             speed_bps: 0,
             peers: 0,
             stream_url: String::new(),
         };
         let rq_holder = self.rqbit_api.clone();
+        let stream_gen = self.stream_gen.clone();
         let dl_dir = self.settings.download_dir.clone();
         let tx = self.tx.clone();
 
@@ -1004,7 +1163,7 @@ impl PopcornEguiApp {
                 let session = match Session::new(out_dir).await {
                     Ok(s) => s,
                     Err(e) => {
-                        let _ = tx.send(AppEvent::StreamStarted { url: String::new(), title, torrent_id: 0, rq_port: 0, err: Some(e.to_string()) });
+                        let _ = tx.send(AppEvent::StreamError { stream_id: my_gen, err: e.to_string() });
                         ctx.request_repaint();
                         return;
                     }
@@ -1014,7 +1173,7 @@ impl PopcornEguiApp {
                 let listener = match RqTcpListener::bind_tcp("127.0.0.1:0".parse().unwrap(), Default::default()) {
                     Ok(l) => l,
                     Err(e) => {
-                        let _ = tx.send(AppEvent::StreamStarted { url: String::new(), title, torrent_id: 0, rq_port: 0, err: Some(e.to_string()) });
+                        let _ = tx.send(AppEvent::StreamError { stream_id: my_gen, err: e.to_string() });
                         ctx.request_repaint();
                         return;
                     }
@@ -1026,52 +1185,125 @@ impl PopcornEguiApp {
             let (api, port) = guard.as_ref().unwrap().clone();
             drop(guard);
 
-            match api.api_add_torrent(AddTorrent::from_url(&magnet), Some(AddTorrentOptions { overwrite: true, ..Default::default() })).await {
-                Ok(added) => {
-                    let Some(id) = added.id else {
-                        let _ = tx.send(AppEvent::StreamStarted { url: String::new(), title, torrent_id: 0, rq_port: port, err: Some("Missing torrent id".into()) });
-                        return;
-                    };
-                    let files = added.details.files.unwrap_or_default();
-                    let pref = preferred_file.replace('\\', "/").to_lowercase();
-                    let mut chosen = 0usize;
-                    let mut best_len = 0u64;
-                    let mut matched = false;
-                    for (i, f) in files.iter().enumerate() {
-                        let norm = f.name.replace('\\', "/").to_lowercase();
-                        if !pref.is_empty() && norm.ends_with(&pref) {
-                            chosen = i;
-                            matched = true;
-                            break;
-                        }
-                        if VIDEO_EXTS.iter().any(|e| norm.ends_with(e)) && f.length > best_len {
-                            chosen = i;
-                            best_len = f.length;
-                        }
-                    }
-                    if !matched && best_len == 0 {
-                        for (i, f) in files.iter().enumerate() {
-                            if f.length > best_len {
-                                chosen = i;
-                                best_len = f.length;
-                            }
-                        }
-                    }
-                    let mut only = HashSet::new();
-                    only.insert(chosen);
-                    let _ = api.api_torrent_action_update_only_files(TorrentIdOrHash::Id(id), &only).await;
-                    let url = format!("http://127.0.0.1:{port}/torrents/{id}/stream/{chosen}");
-                    let _ = tx.send(AppEvent::StreamStarted { url, title, torrent_id: id, rq_port: port, err: None });
-                }
+            if stream_gen.load(Ordering::SeqCst) != my_gen {
+                return;
+            }
+
+            // Add PAUSED first so librqbit never downloads random pieces or extra files
+            let added = match api
+                .api_add_torrent(
+                    AddTorrent::from_url(&magnet),
+                    Some(AddTorrentOptions {
+                        overwrite: true,
+                        paused: true,
+                        ..Default::default()
+                    }),
+                )
+                .await
+            {
+                Ok(a) => a,
                 Err(e) => {
-                    let _ = tx.send(AppEvent::StreamStarted { url: String::new(), title, torrent_id: 0, rq_port: port, err: Some(e.to_string()) });
+                    let _ = tx.send(AppEvent::StreamError { stream_id: my_gen, err: e.to_string() });
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+
+            let Some(id) = added.id else {
+                let _ = tx.send(AppEvent::StreamError { stream_id: my_gen, err: "Missing torrent id".into() });
+                ctx.request_repaint();
+                return;
+            };
+
+            if stream_gen.load(Ordering::SeqCst) != my_gen {
+                let _ = api.api_torrent_action_delete(TorrentIdOrHash::Id(id)).await;
+                return;
+            }
+
+            // Pick ONLY the single target video file
+            let files = added.details.files.unwrap_or_default();
+            let pref = preferred_file.replace('\\', "/").to_lowercase();
+            let mut chosen = 0usize;
+            let mut best_len = 0u64;
+            let mut matched = false;
+            for (i, f) in files.iter().enumerate() {
+                let norm = f.name.replace('\\', "/").to_lowercase();
+                if !pref.is_empty() && norm.ends_with(&pref) {
+                    chosen = i;
+                    matched = true;
+                    break;
+                }
+                if VIDEO_EXTS.iter().any(|e| norm.ends_with(e)) && f.length > best_len {
+                    chosen = i;
+                    best_len = f.length;
                 }
             }
+            if !matched && best_len == 0 {
+                for (i, f) in files.iter().enumerate() {
+                    if f.length > best_len {
+                        chosen = i;
+                        best_len = f.length;
+                    }
+                }
+            }
+
+            let mut only = HashSet::new();
+            only.insert(chosen);
+            let _ = api.api_torrent_action_update_only_files(TorrentIdOrHash::Id(id), &only).await;
+            let url = format!("http://127.0.0.1:{port}/torrents/{id}/stream/{chosen}");
+            let _ = tx.send(AppEvent::StreamAttached { stream_id: my_gen, torrent_id: id, url: url.clone() });
+            ctx.request_repaint();
+
+            // Start torrent and open a sequential FileStream from byte 0 so librqbit
+            // immediately prioritizes pieces 0, 1, 2... (32 MB sequential lookahead)
+            let _ = api.api_torrent_action_start(TorrentIdOrHash::Id(id)).await;
+
+            let target = if best_len > 0 { best_len.min(PREBUFFER_TARGET_BYTES) } else { PREBUFFER_TARGET_BYTES };
+            if let Ok(mut pre) = api.api_stream(TorrentIdOrHash::Id(id), chosen).await {
+                let mut got: u64 = 0;
+                let mut buf = vec![0u8; 64 * 1024];
+                let deadline = Instant::now() + Duration::from_secs(25);
+                let mut last_ui = Instant::now();
+                while got < target && Instant::now() < deadline {
+                    if stream_gen.load(Ordering::SeqCst) != my_gen {
+                        drop(pre);
+                        let _ = api.api_torrent_action_delete(TorrentIdOrHash::Id(id)).await;
+                        return;
+                    }
+                    let remain = (deadline.saturating_duration_since(Instant::now())).max(Duration::from_millis(200));
+                    match tokio::time::timeout(remain.min(Duration::from_secs(2)), pre.read(&mut buf)).await {
+                        Ok(Ok(0)) => break,
+                        Ok(Ok(n)) => {
+                            got += n as u64;
+                            if last_ui.elapsed() > Duration::from_millis(180) {
+                                last_ui = Instant::now();
+                                let _ = tx.send(AppEvent::StreamBufferProgress { stream_id: my_gen, got, target });
+                                ctx.request_repaint();
+                            }
+                        }
+                        Ok(Err(_)) => break,
+                        Err(_) => {
+                            let _ = tx.send(AppEvent::StreamBufferProgress { stream_id: my_gen, got, target });
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+                // Drop pre-buffer stream right before launching the player so the player's
+                // HTTP Range cursor owns librqbit's 32 MB sequential lookahead window.
+                drop(pre);
+            }
+
+            if stream_gen.load(Ordering::SeqCst) != my_gen {
+                let _ = api.api_torrent_action_delete(TorrentIdOrHash::Id(id)).await;
+                return;
+            }
+            let _ = tx.send(AppEvent::StreamReady { stream_id: my_gen, url, title, torrent_id: id });
             ctx.request_repaint();
         });
     }
 
     fn stop_playback(&mut self) {
+        self.stream_gen.fetch_add(1, Ordering::SeqCst);
         if let Some(id) = self.active_torrent_id.take() {
             let rq_holder = self.rqbit_api.clone();
             self.rt.spawn(async move {
@@ -1085,15 +1317,16 @@ impl PopcornEguiApp {
     }
 
     fn poll_events(&mut self, ctx: &egui::Context) {
+        let cur_gen = self.stream_gen.load(Ordering::SeqCst);
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 AppEvent::CatalogLoaded { items, err } => {
                     self.items = items;
                     self.status_msg = err.unwrap_or_default();
                 }
-                AppEvent::PosterLoaded { url, img } => {
+                AppEvent::ImageLoaded { url, img } => {
                     let tex = ctx.load_texture(&url, img, egui::TextureOptions::LINEAR);
-                    self.posters.insert(url, tex);
+                    self.images.insert(url, tex);
                 }
                 AppEvent::DetailReady { item_key, imdb_id, episodes, streams, err } => {
                     let mut auto_fetch: Option<(i32, i32, bool)> = None;
@@ -1104,6 +1337,7 @@ impl PopcornEguiApp {
                             }
                             self.detail_episodes = episodes;
                             self.detail_streams = streams;
+                            self.detail_selected_stream = 0;
                             self.detail_loading = false;
                             if let Some(e) = err {
                                 self.status_msg = e;
@@ -1120,6 +1354,7 @@ impl PopcornEguiApp {
                 }
                 AppEvent::EpisodeStreams { streams } => {
                     self.detail_streams = streams;
+                    self.detail_selected_stream = 0;
                     self.detail_loading = false;
                 }
                 AppEvent::TorrentResults { entries, err } => {
@@ -1129,24 +1364,45 @@ impl PopcornEguiApp {
                         self.status_msg = e;
                     }
                 }
-                AppEvent::StreamStarted { url, title, torrent_id, rq_port: _, err } => {
-                    if let Some(e) = err {
-                        self.active_stream.status = format!("Error: {e}");
-                        self.active_stream.active = false;
-                    } else {
+                AppEvent::StreamAttached { stream_id, torrent_id, url } => {
+                    if stream_id == cur_gen {
                         self.active_torrent_id = Some(torrent_id);
+                        self.active_stream.stream_url = url;
+                        self.active_stream.status = "Buffering sequentially (piece 0)...".into();
+                    }
+                }
+                AppEvent::StreamBufferProgress { stream_id, got, target } => {
+                    if stream_id == cur_gen {
+                        let pct = if target > 0 { (got as f32 / target as f32) * 100.0 } else { 0.0 };
+                        self.active_stream.buffer_pct = pct.clamp(0.0, 100.0);
+                        self.active_stream.status = format!(
+                            "Pre-buffering sequentially: {} / {}",
+                            format_bytes(got),
+                            format_bytes(target)
+                        );
+                    }
+                }
+                AppEvent::StreamReady { stream_id, url, title, torrent_id } => {
+                    if stream_id == cur_gen {
+                        self.active_torrent_id = Some(torrent_id);
+                        self.active_stream.buffering = false;
+                        self.active_stream.buffer_pct = 100.0;
                         self.active_stream.stream_url = url.clone();
-                        self.active_stream.status = "Streaming".into();
+                        self.active_stream.status = "Streaming sequentially".into();
                         launch_player(&self.settings.default_player, &url, &title, &self.settings);
                     }
                 }
-                AppEvent::StreamStats { progress, speed_bps, peers, active } => {
+                AppEvent::StreamError { stream_id, err } => {
+                    if stream_id == cur_gen {
+                        self.active_stream.buffering = false;
+                        self.active_stream.status = format!("Error: {err}");
+                        self.active_stream.active = false;
+                    }
+                }
+                AppEvent::StreamStats { progress, speed_bps, peers } => {
                     self.active_stream.progress = progress;
                     self.active_stream.speed_bps = speed_bps;
                     self.active_stream.peers = peers;
-                    if !active {
-                        self.active_stream.active = false;
-                    }
                 }
             }
         }
@@ -1171,7 +1427,6 @@ impl PopcornEguiApp {
                                 progress: pct as f32,
                                 speed_bps: (mbps * 125_000.0) as u64,
                                 peers,
-                                active: true,
                             });
                             ctx_c.request_repaint();
                         }
@@ -1180,187 +1435,472 @@ impl PopcornEguiApp {
             }
         }
     }
-}
 
-impl eframe::App for PopcornEguiApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_events(ctx);
+    fn render_topbar(&mut self, ctx: &egui::Context) {
+        let bar_frame = Frame::NONE
+            .fill(PT_HEADER)
+            .inner_margin(Margin::symmetric(20, 0))
+            .stroke(Stroke::new(1.0, Color32::from_rgb(10, 11, 14)));
 
-        TopBottomPanel::top("topbar").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Popcorn Native").strong().size(16.0).color(Color32::from_rgb(96, 165, 250)));
-                ui.label(RichText::new("egui + librqbit").small().color(Color32::GRAY));
-                ui.separator();
+        TopBottomPanel::top("topbar")
+            .exact_height(56.0)
+            .frame(bar_frame)
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    // Brand emblem
+                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
+                    ui.painter().circle_filled(dot_rect.center(), 5.5, PT_BLUE);
+                    ui.painter().circle_stroke(dot_rect.center(), 7.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(45, 114, 217, 110)));
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("Popcorn").font(FontId::proportional(17.5)).strong().color(Color32::WHITE));
+                    ui.label(RichText::new("Time").font(FontId::proportional(17.5)).color(PT_BLUE));
+                    ui.add_space(18.0);
 
-                for (t, label) in [
-                    (Tab::Movies, "Movies"),
-                    (Tab::Series, "Series"),
-                    (Tab::Anime, "Anime"),
-                    (Tab::Bookmarks, "Saved"),
-                    (Tab::Watched, "Watched"),
-                    (Tab::Torrents, "Torrents"),
-                ] {
-                    if ui.selectable_label(self.tab == t, label).clicked() {
-                        self.tab = t;
-                        self.catalog_query.clear();
-                        self.fetch_catalog(ctx.clone());
-                    }
-                }
-
-                ui.separator();
-                egui::ComboBox::from_id_salt("sort_combo")
-                    .selected_text(self.sort.label())
-                    .show_ui(ui, |ui| {
-                        for sk in [SortKind::Trending, SortKind::Popularity, SortKind::Latest, SortKind::Rating] {
-                            if ui.selectable_value(&mut self.sort, sk, sk.label()).clicked() {
-                                self.fetch_catalog(ctx.clone());
-                            }
+                    // Popcorn Time underlined navigation tabs
+                    for (t, label) in [
+                        (Tab::Movies, "Movies"),
+                        (Tab::Series, "TV Series"),
+                        (Tab::Anime, "Anime"),
+                        (Tab::Bookmarks, "Favorites"),
+                        (Tab::Watched, "Watched"),
+                        (Tab::Torrents, "Torrents"),
+                    ] {
+                        let active = self.tab == t && self.selected_item.is_none();
+                        let font = FontId::proportional(13.5);
+                        let text_w = ui.painter().layout_no_wrap(label.into(), font.clone(), Color32::WHITE).size().x;
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(text_w + 22.0, 54.0), Sense::click());
+                        let color = if active || resp.hovered() { Color32::WHITE } else { PT_SUBTEXT };
+                        ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, font, color);
+                        if active {
+                            let underline = Rect::from_min_max(
+                                Pos2::new(rect.left() + 6.0, rect.bottom() - 3.5),
+                                Pos2::new(rect.right() - 6.0, rect.bottom()),
+                            );
+                            ui.painter().rect_filled(underline, CornerRadius::same(2), PT_BLUE);
                         }
-                    });
-
-                let cat_resp = ui.add(egui::TextEdit::singleline(&mut self.catalog_query).hint_text("Search...").desired_width(130.0));
-                if cat_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    if matches!(self.tab, Tab::Torrents | Tab::Bookmarks | Tab::Watched) {
-                        self.tab = Tab::Movies;
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            self.selected_item = None;
+                            self.tab = t;
+                            self.catalog_query.clear();
+                            self.fetch_catalog(ctx.clone());
+                        }
                     }
-                    self.fetch_catalog(ctx.clone());
-                }
 
-                let tor_resp = ui.add(egui::TextEdit::singleline(&mut self.torrent_query).hint_text("Torrents...").desired_width(130.0));
-                if tor_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    self.run_torrent_search(ctx.clone());
-                }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // Settings button
+                        let gear = ui.add(
+                            egui::Button::new(RichText::new("Settings").size(12.5).color(PT_SUBTEXT))
+                                .fill(PT_SURFACE)
+                                .stroke(Stroke::new(1.0, PT_BORDER))
+                                .corner_radius(CornerRadius::same(16)),
+                        );
+                        if gear.clicked() {
+                            self.show_settings = true;
+                        }
 
-                if ui.button("Settings").clicked() {
-                    self.show_settings = true;
-                }
-            });
-            ui.add_space(4.0);
-        });
-
-        if self.active_stream.active {
-            TopBottomPanel::bottom("stream_bar").show(ctx, |ui| {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&self.active_stream.title).strong());
-                    ui.label(format!(
-                        "{} · {:.1}% · {}/s · {} peers",
-                        self.active_stream.status,
-                        self.active_stream.progress,
-                        format_bytes(self.active_stream.speed_bps),
-                        self.active_stream.peers
-                    ));
-                    if !self.active_stream.stream_url.is_empty() && ui.button("Re-open Player").clicked() {
-                        launch_player(&self.settings.default_player, &self.active_stream.stream_url, &self.active_stream.title, &self.settings);
-                    }
-                    if ui.button("Stop").clicked() {
-                        self.stop_playback();
-                    }
-                });
-                ui.add(egui::ProgressBar::new((self.active_stream.progress / 100.0).clamp(0.0, 1.0)));
-                ui.add_space(4.0);
-            });
-        }
-
-        CentralPanel::default().show(ctx, |ui| {
-            if !self.status_msg.is_empty() {
-                ui.label(RichText::new(&self.status_msg).color(Color32::from_rgb(248, 113, 113)));
-                ui.add_space(6.0);
-            }
-
-            if self.tab == Tab::Torrents {
-                ui.horizontal(|ui| {
-                    egui::ComboBox::from_label("Category")
-                        .selected_text(&self.torrent_category)
-                        .show_ui(ui, |ui| {
-                            for c in ["All", "Movies", "Series", "Anime"] {
-                                ui.selectable_value(&mut self.torrent_category, c.to_string(), c);
-                            }
-                        });
-                    let r = ui.add(egui::TextEdit::singleline(&mut self.torrent_query).hint_text("Search apibay / yts.pw or paste magnet:...").desired_width(360.0));
-                    if (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) || ui.button("Search").clicked() {
-                        self.run_torrent_search(ctx.clone());
-                    }
-                });
-                ui.separator();
-                if self.torrent_loading {
-                    ui.label("Searching...");
-                }
-                ScrollArea::vertical().show(ui, |ui| {
-                    for s in self.torrent_results.clone() {
-                        ui.group(|ui| {
+                        // Direct Torrents search bar (right next to catalog search)
+                        let tor_frame = Frame::NONE
+                            .fill(PT_INPUT)
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(45, 76, 128)))
+                            .corner_radius(CornerRadius::same(16))
+                            .inner_margin(Margin::symmetric(10, 4));
+                        tor_frame.show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(&s.title).strong());
-                                ui.label(RichText::new(format!("[{}] {} · {} seeds · {}", s.provider, s.quality, s.seeds, s.size)).small().color(Color32::LIGHT_GREEN));
-                                if ui.button("Play").clicked() {
-                                    self.start_playback(s.magnet.clone(), s.title.clone(), s.file.clone(), ctx.clone());
+                                ui.label(RichText::new("Magnet").size(11.0).color(PT_BLUE));
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(&mut self.torrent_query)
+                                        .hint_text("Torrents...")
+                                        .frame(false)
+                                        .desired_width(115.0),
+                                );
+                                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                    self.run_torrent_search(ctx.clone());
                                 }
                             });
                         });
-                    }
-                });
-            } else {
-                let items_snapshot = self.items.clone();
-                for it in &items_snapshot {
-                    if !it.poster.is_empty() {
-                        self.request_poster(&it.poster, ctx.clone());
-                    }
-                }
-                let card_w = 165.0;
-                let cols = ((ui.available_width() / (card_w + 14.0)).floor() as usize).max(1);
-                ScrollArea::vertical().show(ui, |ui| {
-                    egui::Grid::new("poster_grid")
-                        .spacing(Vec2::new(12.0, 12.0))
-                        .show(ui, |ui| {
-                            for (idx, item) in items_snapshot.iter().enumerate() {
-                                ui.vertical(|ui| {
-                                    ui.set_width(card_w);
-                                    let clicked = ui.group(|ui| {
-                                        let img_resp = if let Some(tex) = self.posters.get(&item.poster) {
-                                            ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::new(card_w - 14.0, 224.0)).sense(egui::Sense::click()))
-                                        } else {
-                                            ui.add_sized(Vec2::new(card_w - 14.0, 224.0), egui::Button::new(&item.title))
-                                        };
-                                        ui.add_space(4.0);
-                                        let t_resp = ui.add(egui::Label::new(RichText::new(&item.title).strong()).truncate().sense(egui::Sense::click()));
-                                        ui.label(RichText::new(format!("{} · ★ {:.1}", item.year, item.rating)).small().color(Color32::GRAY));
-                                        img_resp.clicked() || t_resp.clicked()
-                                    }).inner;
-                                    if clicked {
-                                        self.open_detail(item.clone(), ctx.clone());
-                                    }
-                                });
-                                if (idx + 1) % cols == 0 {
-                                    ui.end_row();
+
+                        // Catalog Search bar
+                        let cat_frame = Frame::NONE
+                            .fill(PT_INPUT)
+                            .stroke(Stroke::new(1.0, PT_BORDER))
+                            .corner_radius(CornerRadius::same(16))
+                            .inner_margin(Margin::symmetric(10, 4));
+                        cat_frame.show(ui, |ui| {
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut self.catalog_query)
+                                    .hint_text("Search...")
+                                    .frame(false)
+                                    .desired_width(120.0),
+                            );
+                            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                self.selected_item = None;
+                                if matches!(self.tab, Tab::Torrents | Tab::Bookmarks | Tab::Watched) {
+                                    self.tab = Tab::Movies;
                                 }
+                                self.fetch_catalog(ctx.clone());
                             }
                         });
+
+                        // Sort dropdown (only on catalog tabs)
+                        if matches!(self.tab, Tab::Movies | Tab::Series | Tab::Anime) && self.selected_item.is_none() {
+                            egui::ComboBox::from_id_salt("sort_combo")
+                                .width(105.0)
+                                .selected_text(RichText::new(self.sort.label()).size(12.5))
+                                .show_ui(ui, |ui| {
+                                    for sk in [SortKind::Trending, SortKind::Popularity, SortKind::Latest, SortKind::Rating] {
+                                        if ui.selectable_value(&mut self.sort, sk, sk.label()).clicked() {
+                                            self.fetch_catalog(ctx.clone());
+                                        }
+                                    }
+                                });
+                        }
+                    });
                 });
+            });
+    }
+
+    fn render_stream_bar(&mut self, ctx: &egui::Context) {
+        let bar_frame = Frame::NONE
+            .fill(PT_HEADER)
+            .inner_margin(Margin::symmetric(20, 10))
+            .stroke(Stroke::new(1.0, Color32::from_rgb(35, 58, 96)));
+
+        TopBottomPanel::bottom("stream_bar").frame(bar_frame).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                // SEQUENTIAL badge
+                Frame::NONE
+                    .fill(Color32::from_rgb(20, 46, 84))
+                    .stroke(Stroke::new(1.0, PT_BLUE))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("SEQ").size(10.0).strong().color(Color32::from_rgb(130, 185, 255)));
+                    });
+
+                ui.label(RichText::new(&self.active_stream.title).strong().color(Color32::WHITE));
+                ui.label(RichText::new("·").color(PT_MUTED));
+                ui.label(RichText::new(&self.active_stream.status).size(12.5).color(PT_SUBTEXT));
+                ui.label(RichText::new(format!(
+                    "· {:.1}% · {}/s · {} peers",
+                    self.active_stream.progress,
+                    format_bytes(self.active_stream.speed_bps),
+                    self.active_stream.peers
+                )).size(12.0).color(PT_MUTED));
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let stop_btn = ui.add(
+                        egui::Button::new(RichText::new("Stop").color(Color32::WHITE).size(12.0))
+                            .fill(PT_RED)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(5)),
+                    );
+                    if stop_btn.clicked() {
+                        self.stop_playback();
+                    }
+                    if !self.active_stream.stream_url.is_empty() && !self.active_stream.buffering {
+                        let open_btn = ui.add(
+                            egui::Button::new(RichText::new("Open Player").color(Color32::WHITE).size(12.0))
+                                .fill(PT_BLUE)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(5)),
+                        );
+                        if open_btn.clicked() {
+                            launch_player(&self.settings.default_player, &self.active_stream.stream_url, &self.active_stream.title, &self.settings);
+                        }
+                    }
+                });
+            });
+            ui.add_space(5.0);
+            let frac = if self.active_stream.buffering {
+                (self.active_stream.buffer_pct / 100.0).clamp(0.0, 1.0)
+            } else {
+                (self.active_stream.progress / 100.0).clamp(0.0, 1.0)
+            };
+            let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 5.0), Sense::hover());
+            ui.painter().rect_filled(bar_rect, CornerRadius::same(3), Color32::from_rgb(38, 42, 52));
+            if frac > 0.0 {
+                let fill_rect = Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width() * frac, bar_rect.height()));
+                ui.painter().rect_filled(fill_rect, CornerRadius::same(3), PT_BLUE);
             }
         });
+    }
 
-        // Detail modal
-        if let Some(sel) = self.selected_item.clone() {
-            let mut keep_open = true;
-            egui::Window::new(&sel.title)
-                .open(&mut keep_open)
-                .default_width(760.0)
-                .resizable(true)
-                .show(ctx, |ui| {
-                    ui.label(RichText::new(format!("{} · ★ {:.1}", sel.year, sel.rating)).color(Color32::GRAY));
-                    ui.label(&sel.overview);
-                    ui.add_space(6.0);
+    fn render_poster_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let items_snapshot = self.items.clone();
+        if items_snapshot.is_empty() && self.status_msg.is_empty() {
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new("Nothing here yet.").size(15.0).color(PT_MUTED));
+            });
+            return;
+        }
+        for it in &items_snapshot {
+            if !it.poster.is_empty() {
+                self.request_image(&it.poster, ctx.clone());
+            }
+        }
 
+        let card_w = 172.0;
+        let poster_h = 258.0;
+        let gap_x = 18.0;
+        let gap_y = 22.0;
+        let avail_w = ui.available_width();
+        let cols = (((avail_w + gap_x) / (card_w + gap_x)).floor() as usize).max(1);
+        let row_w = cols as f32 * card_w + (cols.saturating_sub(1)) as f32 * gap_x;
+        let side_pad = ((avail_w - row_w) * 0.5).max(0.0);
+
+        ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+            ui.add_space(6.0);
+            for chunk in items_snapshot.chunks(cols) {
+                ui.horizontal(|ui| {
+                    ui.add_space(side_pad);
+                    for item in chunk {
+                        let card_size = Vec2::new(card_w, poster_h + 44.0);
+                        let (full_rect, resp) = ui.allocate_exact_size(card_size, Sense::click());
+                        let hovered = resp.hovered();
+                        if hovered {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+
+                        let lift = if hovered { -3.0 } else { 0.0 };
+                        let poster_rect = Rect::from_min_size(
+                            Pos2::new(full_rect.left(), full_rect.top() + lift),
+                            Vec2::new(card_w, poster_h),
+                        );
+
+                        let painter = ui.painter();
+                        // Card shadow / background
+                        painter.rect_filled(poster_rect, CornerRadius::same(6), PT_SURFACE);
+
+                        if let Some(tex) = self.images.get(&item.poster) {
+                            let uv = uv_cover(tex.size_vec2(), poster_rect.size());
+                            painter.image(tex.id(), poster_rect, uv, Color32::WHITE);
+                        } else {
+                            let galley = painter.layout(
+                                item.title.clone(),
+                                FontId::proportional(13.0),
+                                PT_MUTED,
+                                card_w - 20.0,
+                            );
+                            painter.galley(
+                                Pos2::new(poster_rect.center().x - galley.size().x * 0.5, poster_rect.center().y - galley.size().y * 0.5),
+                                galley,
+                                PT_MUTED,
+                            );
+                        }
+
+                        // Subtle dark bottom scrim on poster
+                        let scrim = Rect::from_min_max(
+                            Pos2::new(poster_rect.left(), poster_rect.bottom() - 60.0),
+                            poster_rect.max,
+                        );
+                        paint_vertical_gradient(
+                            painter,
+                            scrim,
+                            Color32::TRANSPARENT,
+                            Color32::from_rgba_unmultiplied(0, 0, 0, 150),
+                        );
+
+                        // Watched badge (top-left)
+                        if self.is_watched(item) {
+                            let wr = Rect::from_min_size(Pos2::new(poster_rect.left() + 8.0, poster_rect.top() + 8.0), Vec2::new(56.0, 20.0));
+                            painter.rect_filled(wr, CornerRadius::same(4), Color32::from_rgba_unmultiplied(92, 184, 92, 230));
+                            painter.text(wr.center(), Align2::CENTER_CENTER, "WATCHED", FontId::proportional(9.5), Color32::WHITE);
+                        }
+
+                        // Floating rating pill (top-right)
+                        if item.rating > 0.0 {
+                            let badge_txt = format!("★ {:.1}", item.rating);
+                            let br = Rect::from_min_size(Pos2::new(poster_rect.right() - 52.0, poster_rect.top() + 8.0), Vec2::new(44.0, 20.0));
+                            painter.rect_filled(br, CornerRadius::same(4), Color32::from_rgba_unmultiplied(0, 0, 0, 200));
+                            painter.text(br.center(), Align2::CENTER_CENTER, badge_txt, FontId::proportional(10.5), PT_GOLD);
+                        }
+
+                        // Hover overlay + play circle (classic Popcorn Time hover state)
+                        if hovered {
+                            painter.rect_filled(poster_rect, CornerRadius::same(6), Color32::from_rgba_unmultiplied(11, 19, 31, 125));
+                            painter.circle_filled(poster_rect.center(), 24.0, Color32::from_rgba_unmultiplied(45, 114, 217, 235));
+                            let c = poster_rect.center();
+                            let tri = vec![
+                                Pos2::new(c.x - 6.0, c.y - 10.0),
+                                Pos2::new(c.x - 6.0, c.y + 10.0),
+                                Pos2::new(c.x + 10.0, c.y),
+                            ];
+                            painter.add(egui::Shape::convex_polygon(tri, Color32::WHITE, Stroke::NONE));
+                            painter.rect_stroke(poster_rect, CornerRadius::same(6), Stroke::new(2.0, PT_BLUE), StrokeKind::Inside);
+                        } else {
+                            painter.rect_stroke(poster_rect, CornerRadius::same(6), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22)), StrokeKind::Inside);
+                        }
+
+                        // Title & year beneath poster
+                        let title_pos = Pos2::new(full_rect.left() + 2.0, poster_rect.bottom() + 8.0);
+                        let mut job = egui::text::LayoutJob::simple_singleline(
+                            item.title.clone(),
+                            FontId::proportional(13.0),
+                            if hovered { Color32::WHITE } else { Color32::from_rgb(232, 234, 238) },
+                        );
+                        job.wrap = egui::text::TextWrapping {
+                            max_width: card_w - 4.0,
+                            max_rows: 1,
+                            break_anywhere: false,
+                            overflow_character: Some('…'),
+                        };
+                        let title_galley = painter.layout_job(job);
+                        painter.galley(title_pos, title_galley, PT_TEXT);
+
+                        let sub = if item.year.is_empty() {
+                            if item.kind == "movie" { "Movie".into() } else { "Series".into() }
+                        } else {
+                            item.year.clone()
+                        };
+                        painter.text(
+                            Pos2::new(full_rect.left() + 2.0, poster_rect.bottom() + 26.0),
+                            Align2::LEFT_TOP,
+                            sub,
+                            FontId::proportional(11.5),
+                            PT_MUTED,
+                        );
+
+                        if resp.clicked() {
+                            self.open_detail(item.clone(), ctx.clone());
+                        }
+                        ui.add_space(gap_x);
+                    }
+                });
+                ui.add_space(gap_y);
+            }
+            ui.add_space(20.0);
+        });
+    }
+
+    fn render_detail_page(&mut self, sel: MediaItem, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if !sel.backdrop.is_empty() {
+            self.request_image(&sel.backdrop, ctx.clone());
+        }
+        if !sel.poster.is_empty() {
+            self.request_image(&sel.poster, ctx.clone());
+        }
+
+        let avail = ui.available_rect_before_wrap();
+        // Full-bleed TMDB backdrop fading into Popcorn Time #17181b background
+        let hero_h = (avail.height() * 0.56).clamp(260.0, 440.0);
+        let hero_rect = Rect::from_min_size(avail.min, Vec2::new(avail.width(), hero_h));
+        let bg_painter = ui.painter();
+        if let Some(tex) = self.images.get(&sel.backdrop) {
+            let uv = uv_cover(tex.size_vec2(), hero_rect.size());
+            bg_painter.image(tex.id(), hero_rect, uv, Color32::from_rgba_unmultiplied(255, 255, 255, 130));
+        } else {
+            bg_painter.rect_filled(hero_rect, CornerRadius::ZERO, Color32::from_rgb(16, 20, 28));
+        }
+        paint_vertical_gradient(
+            bg_painter,
+            hero_rect,
+            Color32::from_rgba_unmultiplied(23, 24, 27, 110),
+            PT_BG,
+        );
+
+        ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                let back = ui.add(
+                    egui::Button::new(RichText::new("←  Back").size(13.0).color(Color32::WHITE))
+                        .fill(Color32::from_rgba_unmultiplied(15, 16, 20, 210))
+                        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 35)))
+                        .corner_radius(CornerRadius::same(18)),
+                );
+                if back.clicked() {
+                    self.selected_item = None;
+                }
+            });
+
+            ui.add_space(28.0);
+            ui.horizontal_top(|ui| {
+                ui.add_space(32.0);
+                // Large crisp poster
+                let poster_size = Vec2::new(210.0, 315.0);
+                let (pr, _) = ui.allocate_exact_size(poster_size, Sense::hover());
+                ui.painter().rect_filled(pr, CornerRadius::same(8), PT_SURFACE);
+                if let Some(tex) = self.images.get(&sel.poster) {
+                    let uv = uv_cover(tex.size_vec2(), pr.size());
+                    ui.painter().image(tex.id(), pr, uv, Color32::WHITE);
+                }
+                ui.painter().rect_stroke(pr, CornerRadius::same(8), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 35)), StrokeKind::Inside);
+
+                ui.add_space(28.0);
+
+                // Metadata + actions column
+                ui.vertical(|ui| {
+                    let info_w = (ui.available_width() - 36.0).max(320.0);
+                    ui.set_max_width(info_w);
+
+                    ui.label(RichText::new(&sel.title).font(FontId::proportional(32.0)).strong().color(Color32::WHITE));
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        let cur_name = self
+                        if !sel.year.is_empty() {
+                            ui.label(RichText::new(&sel.year).size(13.5).color(PT_SUBTEXT));
+                            ui.label(RichText::new("·").color(PT_MUTED));
+                        }
+                        if sel.rating > 0.0 {
+                            ui.label(RichText::new(format!("★ {:.1} / 10", sel.rating)).size(13.5).color(PT_GOLD));
+                            ui.label(RichText::new("·").color(PT_MUTED));
+                        }
+                        ui.label(RichText::new(if sel.kind == "movie" { "Movie" } else if sel.is_anime { "Anime Series" } else { "TV Series" }).size(13.0).color(PT_BLUE));
+                        if !sel.imdb_id.is_empty() {
+                            ui.label(RichText::new("·").color(PT_MUTED));
+                            ui.label(RichText::new(&sel.imdb_id).size(12.0).color(PT_MUTED));
+                        }
+                    });
+                    ui.add_space(12.0);
+                    ui.label(RichText::new(&sel.overview).size(14.0).color(PT_SUBTEXT));
+                    ui.add_space(18.0);
+
+                    // Primary Watch Now + Player + Quality + Bookmark + Watched bar
+                    let selected_stream = self.detail_streams.get(self.detail_selected_stream).cloned();
+                    ui.horizontal_wrapped(|ui| {
+                        let watch_btn = ui.add_enabled(
+                            selected_stream.is_some(),
+                            egui::Button::new(RichText::new("  ▶   Watch Now  ").size(14.5).strong().color(Color32::WHITE))
+                                .fill(PT_BLUE)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(6))
+                                .min_size(Vec2::new(150.0, 38.0)),
+                        );
+                        if watch_btn.clicked() {
+                            if let Some(s) = selected_stream.clone() {
+                                self.start_playback(s.magnet, sel.title.clone(), s.file, ctx.clone());
+                            }
+                        }
+
+                        // Quality/Stream picker dropdown
+                        if !self.detail_streams.is_empty() {
+                            let cur_label = selected_stream
+                                .as_ref()
+                                .map(|s| format!("{} · ▲{} · {}", s.quality, s.seeds, s.size))
+                                .unwrap_or_else(|| "Choose stream".into());
+                            egui::ComboBox::from_id_salt("quality_combo")
+                                .width(205.0)
+                                .selected_text(cur_label)
+                                .show_ui(ui, |ui| {
+                                    for (i, s) in self.detail_streams.iter().enumerate() {
+                                        let lbl = format!("[{}] ▲{} · {} · {}", s.quality, s.seeds, s.size, s.provider);
+                                        ui.selectable_value(&mut self.detail_selected_stream, i, lbl);
+                                    }
+                                });
+                        }
+
+                        // Player dropdown
+                        let cur_player = self
                             .players
                             .iter()
                             .find(|p| p.id == self.settings.default_player)
                             .map(|p| p.name.as_str())
-                            .unwrap_or("Default Player");
-                        egui::ComboBox::from_label("Player")
-                            .selected_text(cur_name)
+                            .unwrap_or("Player");
+                        egui::ComboBox::from_id_salt("player_combo")
+                            .width(120.0)
+                            .selected_text(cur_player)
                             .show_ui(ui, |ui| {
                                 for p in &self.players {
                                     if ui.selectable_value(&mut self.settings.default_player, p.id.clone(), &p.name).clicked() {
@@ -1369,8 +1909,8 @@ impl eframe::App for PopcornEguiApp {
                                 }
                             });
 
-                        let bm_lbl = if self.is_bookmarked(&sel) { "Bookmarked" } else { "Bookmark" };
-                        if ui.button(bm_lbl).clicked() {
+                        let bm_lbl = if self.is_bookmarked(&sel) { "★ Favorited" } else { "☆ Favorite" };
+                        if ui.add(egui::Button::new(bm_lbl).fill(PT_SURFACE).corner_radius(CornerRadius::same(6))).clicked() {
                             let k = sel.key();
                             if self.is_bookmarked(&sel) {
                                 self.user_state.bookmarks.retain(|x| x.key() != k);
@@ -1379,8 +1919,9 @@ impl eframe::App for PopcornEguiApp {
                             }
                             save_user_state(&self.user_state);
                         }
-                        let w_lbl = if self.is_watched(&sel) { "Watched" } else { "Mark Watched" };
-                        if ui.button(w_lbl).clicked() {
+
+                        let w_lbl = if self.is_watched(&sel) { "✓ Watched" } else { "Mark Watched" };
+                        if ui.add(egui::Button::new(w_lbl).fill(PT_SURFACE).corner_radius(CornerRadius::same(6))).clicked() {
                             let k = sel.key();
                             if self.is_watched(&sel) {
                                 self.user_state.watched.retain(|x| x.key() != k);
@@ -1389,83 +1930,297 @@ impl eframe::App for PopcornEguiApp {
                             }
                             save_user_state(&self.user_state);
                         }
+
+                        if !self.detail_streams.is_empty() {
+                            let more_lbl = if self.detail_show_more { "Hide Streams" } else { "More Streams" };
+                            if ui.add(egui::Button::new(more_lbl).fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0, PT_BORDER)).corner_radius(CornerRadius::same(6))).clicked() {
+                                self.detail_show_more = !self.detail_show_more;
+                            }
+                        }
                     });
 
-                    if !self.detail_episodes.is_empty() {
-                        ui.separator();
-                        let mut seasons: Vec<i32> = self.detail_episodes.iter().map(|e| e.season).collect();
-                        seasons.sort();
-                        seasons.dedup();
-                        egui::ComboBox::from_label("Season")
-                            .selected_text(format!("Season {}", self.detail_selected_season))
-                            .show_ui(ui, |ui| {
-                                for s in seasons {
-                                    ui.selectable_value(&mut self.detail_selected_season, s, format!("Season {s}"));
-                                }
-                            });
-                        ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
-                            for ep in self.detail_episodes.clone() {
-                                if ep.season != self.detail_selected_season {
-                                    continue;
-                                }
-                                let active = self.detail_selected_ep == Some((ep.season, ep.episode));
-                                if ui.selectable_label(active, format!("E{} · {} ({})", ep.episode, ep.title, ep.released)).clicked() {
-                                    self.fetch_episode_streams(sel.imdb_id.clone(), ep.season, ep.episode, sel.is_anime, ctx.clone());
-                                }
-                            }
-                        });
-                    }
-
-                    ui.separator();
+                    ui.add_space(6.0);
                     if self.detail_loading {
-                        ui.label("Loading live streams...");
+                        ui.label(RichText::new("Fetching live streams...").size(12.5).color(PT_BLUE));
                     } else if self.detail_streams.is_empty() {
-                        ui.label("No streams found yet.");
-                    } else {
-                        ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                            for s in self.detail_streams.clone() {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(format!("[{}]", s.quality)).strong().color(Color32::from_rgb(96, 165, 250)));
-                                    ui.label(RichText::new(format!("▲ {}", s.seeds)).color(Color32::LIGHT_GREEN));
-                                    ui.label(&s.size);
-                                    ui.add(egui::Label::new(&s.title).truncate());
-                                    if ui.button("Play").clicked() {
-                                        self.start_playback(s.magnet.clone(), sel.title.clone(), s.file.clone(), ctx.clone());
-                                    }
-                                });
-                            }
-                        });
+                        ui.label(RichText::new("No streams found yet for this title/episode.").size(12.5).color(PT_MUTED));
+                    } else if let Some(s) = &selected_stream {
+                        ui.label(RichText::new(format!("Top stream: {}  ({})", s.title, s.provider)).size(12.0).color(PT_MUTED));
                     }
                 });
-            if !keep_open {
-                self.selected_item = None;
+            });
+
+            ui.add_space(22.0);
+
+            // Series / Anime 2-column Popcorn Time episode & stream picker
+            if !self.detail_episodes.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_space(32.0);
+                    let mut seasons: Vec<i32> = self.detail_episodes.iter().map(|e| e.season).collect();
+                    seasons.sort();
+                    seasons.dedup();
+                    ui.label(RichText::new("EPISODES").font(FontId::proportional(12.0)).strong().color(PT_MUTED));
+                    ui.add_space(10.0);
+                    egui::ComboBox::from_id_salt("season_combo")
+                        .selected_text(format!("Season {}", self.detail_selected_season))
+                        .show_ui(ui, |ui| {
+                            for s in seasons {
+                                ui.selectable_value(&mut self.detail_selected_season, s, format!("Season {s}"));
+                            }
+                        });
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(32.0);
+                    let list_w = (ui.available_width() - 64.0).max(400.0);
+                    Frame::NONE
+                        .fill(Color32::from_rgb(19, 20, 24))
+                        .stroke(Stroke::new(1.0, PT_BORDER))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width(list_w);
+                            ScrollArea::vertical().id_salt("ep_scroll").max_height(240.0).show(ui, |ui| {
+                                for ep in self.detail_episodes.clone() {
+                                    if ep.season != self.detail_selected_season {
+                                        continue;
+                                    }
+                                    let active = self.detail_selected_ep == Some((ep.season, ep.episode));
+                                    let row_bg = if active { PT_SURFACE_HOVER } else { Color32::TRANSPARENT };
+                                    let (rr, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
+                                    if active || resp.hovered() {
+                                        ui.painter().rect_filled(rr, CornerRadius::same(5), if active { row_bg } else { PT_SURFACE });
+                                    }
+                                    if active {
+                                        ui.painter().rect_filled(
+                                            Rect::from_min_size(rr.min, Vec2::new(3.5, rr.height())),
+                                            CornerRadius::same(2),
+                                            PT_BLUE,
+                                        );
+                                    }
+                                    ui.painter().text(
+                                        Pos2::new(rr.left() + 14.0, rr.center().y),
+                                        Align2::LEFT_CENTER,
+                                        format!("{}  ·  {}", ep.episode, ep.title),
+                                        FontId::proportional(13.0),
+                                        if active || resp.hovered() { Color32::WHITE } else { PT_SUBTEXT },
+                                    );
+                                    ui.painter().text(
+                                        Pos2::new(rr.right() - 12.0, rr.center().y),
+                                        Align2::RIGHT_CENTER,
+                                        &ep.released,
+                                        FontId::proportional(11.5),
+                                        PT_MUTED,
+                                    );
+                                    if resp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if resp.clicked() {
+                                        self.fetch_episode_streams(sel.imdb_id.clone(), ep.season, ep.episode, sel.is_anime, ctx.clone());
+                                    }
+                                }
+                            });
+                        });
+                });
+                ui.add_space(16.0);
             }
+
+            // Expandable stream table (always shown if More Streams clicked, or for movies)
+            if (self.detail_show_more || self.detail_episodes.is_empty()) && !self.detail_streams.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_space(32.0);
+                    ui.label(RichText::new("AVAILABLE STREAMS (SEQUENTIAL)").font(FontId::proportional(11.5)).strong().color(PT_MUTED));
+                });
+                ui.add_space(6.0);
+                let streams_snap = self.detail_streams.clone();
+                ui.horizontal(|ui| {
+                    ui.add_space(32.0);
+                    let w = (ui.available_width() - 64.0).max(400.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(w);
+                        for (idx, s) in streams_snap.into_iter().enumerate() {
+                            self.render_stream_row(ui, idx, &s, &sel.title, ctx.clone());
+                            ui.add_space(4.0);
+                        }
+                    });
+                });
+            }
+            ui.add_space(28.0);
+        });
+    }
+
+    fn render_stream_row(&mut self, ui: &mut egui::Ui, idx: usize, s: &StreamEntry, play_title: &str, ctx: egui::Context) {
+        let selected = idx == self.detail_selected_stream && self.selected_item.is_some();
+        let frame = Frame::NONE
+            .fill(if selected { PT_SURFACE_HOVER } else { PT_SURFACE })
+            .stroke(Stroke::new(1.0, if selected { PT_BLUE } else { PT_BORDER }))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(12, 8));
+
+        frame.show(ui, |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let play = ui.add(
+                    egui::Button::new(RichText::new("Play").size(12.0).strong().color(Color32::WHITE))
+                        .fill(PT_BLUE)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(5)),
+                );
+                if play.clicked() {
+                    self.start_playback(s.magnet.clone(), play_title.to_string(), s.file.clone(), ctx);
+                }
+
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    // Quality pill
+                    Frame::NONE
+                        .fill(Color32::from_rgb(20, 46, 84))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(&s.quality).size(11.0).strong().color(Color32::from_rgb(130, 185, 255)));
+                        });
+
+                    ui.label(RichText::new(format!("▲ {}", s.seeds)).size(12.0).strong().color(PT_GREEN));
+                    if !s.size.is_empty() {
+                        ui.label(RichText::new(&s.size).size(12.0).color(PT_MUTED));
+                    }
+                    ui.label(RichText::new(format!("[{}]", s.provider)).size(11.0).color(PT_MUTED));
+                    ui.add(egui::Label::new(RichText::new(&s.title).size(12.5).color(PT_TEXT)).truncate());
+                });
+            });
+        });
+    }
+
+    fn render_torrents_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            ui.label(RichText::new("Direct Torrent Search").font(FontId::proportional(20.0)).strong().color(Color32::WHITE));
+        });
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            egui::ComboBox::from_id_salt("tor_cat_combo")
+                .width(100.0)
+                .selected_text(&self.torrent_category)
+                .show_ui(ui, |ui| {
+                    for c in ["All", "Movies", "Series", "Anime"] {
+                        ui.selectable_value(&mut self.torrent_category, c.to_string(), c);
+                    }
+                });
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut self.torrent_query)
+                    .hint_text("Search apibay / yts.pw or paste magnet:...")
+                    .desired_width(420.0),
+            );
+            let search_clicked = ui.add(
+                egui::Button::new(RichText::new("Search").strong().color(Color32::WHITE))
+                    .fill(PT_BLUE)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(6)),
+            ).clicked();
+            if (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) || search_clicked {
+                self.run_torrent_search(ctx.clone());
+            }
+        });
+        ui.add_space(12.0);
+        if self.torrent_loading {
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                ui.label(RichText::new("Searching live torrent indexes...").color(PT_BLUE));
+            });
+            return;
         }
+        let res = self.torrent_results.clone();
+        ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                let w = (ui.available_width() - 48.0).max(400.0);
+                ui.vertical(|ui| {
+                    ui.set_width(w);
+                    for (idx, s) in res.into_iter().enumerate() {
+                        self.render_stream_row(ui, idx, &s, &s.title, ctx.clone());
+                        ui.add_space(5.0);
+                    }
+                });
+            });
+            ui.add_space(20.0);
+        });
+    }
+}
+
+impl eframe::App for PopcornEguiApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_events(ctx);
+        if self.active_stream.active {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+
+        self.render_topbar(ctx);
+        if self.active_stream.active {
+            self.render_stream_bar(ctx);
+        }
+
+        CentralPanel::default()
+            .frame(Frame::NONE.fill(PT_BG).inner_margin(Margin::ZERO))
+            .show(ctx, |ui| {
+                if let Some(sel) = self.selected_item.clone() {
+                    self.render_detail_page(sel, ui, ctx);
+                } else {
+                    if !self.status_msg.is_empty() {
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(24.0);
+                            ui.label(RichText::new(&self.status_msg).color(PT_RED));
+                        });
+                    }
+                    if self.tab == Tab::Torrents {
+                        self.render_torrents_page(ui, ctx);
+                    } else {
+                        ui.add_space(12.0);
+                        self.render_poster_grid(ui, ctx);
+                    }
+                }
+            });
 
         // Settings modal
         if self.show_settings {
             let mut keep_open = true;
             egui::Window::new("Settings")
                 .open(&mut keep_open)
-                .default_width(480.0)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .fixed_size(Vec2::new(480.0, 310.0))
                 .show(ctx, |ui| {
-                    ui.label("TMDB v3 API Key (blank = auto-detect from env / Popcorn Time)");
-                    ui.text_edit_singleline(&mut self.settings.tmdb_key);
-                    ui.label("Torrentio URL");
-                    ui.text_edit_singleline(&mut self.settings.torrentio_base);
-                    ui.label("Custom Player Executable Path (optional)");
-                    ui.text_edit_singleline(&mut self.settings.custom_player_path);
-                    ui.label("Temp Download Folder (blank = system temp)");
-                    ui.text_edit_singleline(&mut self.settings.download_dir);
-                    if ui.button("Save").clicked() {
-                        save_settings(&self.settings);
-                        self.players = detect_players(&self.settings);
-                        if self.settings.tmdb_key.trim().is_empty() {
-                            self.settings.tmdb_key = autodetect_tmdb_key();
+                    ui.label(RichText::new("TMDB v3 API Key (blank = auto-detect from env / Popcorn Time)").size(12.5).color(PT_MUTED));
+                    ui.add(egui::TextEdit::singleline(&mut self.settings.tmdb_key).desired_width(f32::INFINITY));
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Torrentio URL").size(12.5).color(PT_MUTED));
+                    ui.add(egui::TextEdit::singleline(&mut self.settings.torrentio_base).desired_width(f32::INFINITY));
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Custom Player Executable Path (optional)").size(12.5).color(PT_MUTED));
+                    ui.add(egui::TextEdit::singleline(&mut self.settings.custom_player_path).desired_width(f32::INFINITY));
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Temp Download Folder (blank = system temp)").size(12.5).color(PT_MUTED));
+                    ui.add(egui::TextEdit::singleline(&mut self.settings.download_dir).desired_width(f32::INFINITY));
+                    ui.add_space(14.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let save_btn = ui.add(
+                            egui::Button::new(RichText::new("  Save  ").strong().color(Color32::WHITE))
+                                .fill(PT_BLUE)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(6)),
+                        );
+                        if save_btn.clicked() {
+                            save_settings(&self.settings);
+                            self.players = detect_players(&self.settings);
+                            if self.settings.tmdb_key.trim().is_empty() {
+                                self.settings.tmdb_key = autodetect_tmdb_key();
+                            }
+                            self.fetch_catalog(ctx.clone());
+                            self.show_settings = false;
                         }
-                        self.fetch_catalog(ctx.clone());
-                        self.show_settings = false;
-                    }
+                    });
                 });
             if !keep_open {
                 self.show_settings = false;
@@ -1477,8 +2232,8 @@ impl eframe::App for PopcornEguiApp {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1240.0, 760.0])
-            .with_min_inner_size([860.0, 520.0])
+            .with_inner_size([1280.0, 780.0])
+            .with_min_inner_size([920.0, 560.0])
             .with_title("Popcorn Native (Rust + egui)"),
         ..Default::default()
     };
