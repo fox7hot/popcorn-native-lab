@@ -27,3 +27,4 @@ target/
 Thumbs.db
 settings.json
 state.json
+downloads/
