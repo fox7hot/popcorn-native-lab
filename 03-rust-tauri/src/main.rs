@@ -267,7 +267,7 @@ async fn ensure_rqbit(inner: &mut EngineInner, download_dir: &str) -> Result<(Ap
     let session = Session::new(out_dir)
         .await
         .map_err(|e| format!("Failed to start librqbit session: {e}"))?;
-    let api = Api::new(session, None);
+    let api = Api::new(session, None, None);
     let http_api = HttpApi::new(
         api.clone(),
         Some(HttpApiOptions {

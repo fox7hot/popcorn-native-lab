@@ -1009,7 +1009,7 @@ impl PopcornEguiApp {
                         return;
                     }
                 };
-                let api = Api::new(session, None);
+                let api = Api::new(session, None, None);
                 let http_api = HttpApi::new(api.clone(), Some(HttpApiOptions { allow_create: true, ..Default::default() }));
                 let listener = match RqTcpListener::bind_tcp("127.0.0.1:0".parse().unwrap(), Default::default()) {
                     Ok(l) => l,
@@ -1096,6 +1096,7 @@ impl PopcornEguiApp {
                     self.posters.insert(url, tex);
                 }
                 AppEvent::DetailReady { item_key, imdb_id, episodes, streams, err } => {
+                    let mut auto_fetch: Option<(i32, i32, bool)> = None;
                     if let Some(sel) = &mut self.selected_item {
                         if sel.key() == item_key {
                             if !imdb_id.is_empty() {
@@ -1109,9 +1110,12 @@ impl PopcornEguiApp {
                             }
                             if let Some(last) = self.detail_episodes.last().cloned() {
                                 self.detail_selected_season = last.season;
-                                self.fetch_episode_streams(imdb_id, last.season, last.episode, sel.is_anime, ctx.clone());
+                                auto_fetch = Some((last.season, last.episode, sel.is_anime));
                             }
                         }
+                    }
+                    if let Some((season, episode, is_anime)) = auto_fetch {
+                        self.fetch_episode_streams(imdb_id, season, episode, is_anime, ctx.clone());
                     }
                 }
                 AppEvent::EpisodeStreams { streams } => {
