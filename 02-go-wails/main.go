@@ -441,7 +441,15 @@ func startLocalServer(ss *StreamState) (int, error) {
 		}
 		rd := f.NewReader()
 		defer rd.Close()
-		rd.SetContext(r.Context())
+		done := make(chan struct{})
+		defer close(done)
+		go func() {
+			select {
+			case <-r.Context().Done():
+				_ = rd.Close()
+			case <-done:
+			}
+		}()
 		rd.SetResponsive()
 		if strings.HasSuffix(strings.ToLower(f.DisplayPath()), ".mkv") {
 			w.Header().Set("Content-Type", "video/x-matroska")
