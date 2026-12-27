@@ -17,8 +17,13 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use tauri::{WebviewUrl, WebviewWindowBuilder};
+use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
+
+const PREBUFFER_TARGET_BYTES: u64 = 2 * 1024 * 1024;
 
 const INDEX_HTML: &str = include_str!("../../shared-ui/index.html");
 const STYLES_CSS: &str = include_str!("../../shared-ui/styles.css");
@@ -86,10 +91,14 @@ struct EngineInner {
     active_title: String,
     active_magnet: String,
     active_stream_url: String,
+    buffering: bool,
+    buffer_got: u64,
+    buffer_target: u64,
 }
 
 struct AppState {
     engine: Mutex<EngineInner>,
+    stream_gen: Arc<AtomicU64>,
 }
 
 fn data_dir() -> PathBuf {
@@ -241,9 +250,20 @@ fn launch_player(player_id: &str, url: &str, title: &str, settings: &Settings) -
         if p.id == player_id && !p.path.is_empty() {
             let mut cmd = Command::new(&p.path);
             if player_id == "vlc" {
-                cmd.args(["--no-video-title-show", &format!("--meta-title={title}"), url]);
+                cmd.args([
+                    "--no-video-title-show",
+                    "--network-caching=3000",
+                    "--file-caching=3000",
+                    &format!("--meta-title={title}"),
+                    url,
+                ]);
             } else if player_id == "mpv" || player_id == "mpvnet" {
-                cmd.args([&format!("--force-media-title={title}"), url]);
+                cmd.args([
+                    "--cache=yes",
+                    "--demuxer-readahead-secs=30",
+                    &format!("--force-media-title={title}"),
+                    url,
+                ]);
             } else {
                 cmd.arg(url);
             }
@@ -326,12 +346,16 @@ async fn h_post_state(Json(st): Json<UserState>) -> impl IntoResponse {
 }
 
 async fn h_stop(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    state.stream_gen.fetch_add(1, Ordering::SeqCst);
     let mut inner = state.engine.lock().await;
     if let (Some(api), Some(id)) = (inner.rqbit_api.clone(), inner.active_id.take()) {
         let _ = api.api_torrent_action_delete(TorrentIdOrHash::Id(id)).await;
     }
     inner.active_magnet.clear();
     inner.active_stream_url.clear();
+    inner.buffering = false;
+    inner.buffer_got = 0;
+    inner.buffer_target = 0;
     Json(json!({ "ok": true }))
 }
 
@@ -341,6 +365,9 @@ async fn h_stream_status(State(state): State<Arc<AppState>>) -> impl IntoRespons
         return Json(json!({ "active": false, "status": "Idle", "progress": 0, "downloadRate": 0, "peers": 0 }));
     };
     let title = inner.active_title.clone();
+    let buffering = inner.buffering;
+    let buf_got = inner.buffer_got;
+    let buf_target = inner.buffer_target;
     drop(inner);
 
     match api.api_stats_v1(TorrentIdOrHash::Id(id)) {
@@ -348,7 +375,13 @@ async fn h_stream_status(State(state): State<Arc<AppState>>) -> impl IntoRespons
             let v = serde_json::to_value(stats).unwrap_or(Value::Null);
             let prog = v.get("progress_bytes").and_then(|x| x.as_f64()).unwrap_or(0.0);
             let total = v.get("total_bytes").and_then(|x| x.as_f64()).unwrap_or(0.0);
-            let pct = if total > 0.0 { (prog / total) * 100.0 } else { 0.0 };
+            let pct = if buffering && buf_target > 0 {
+                ((buf_got as f64 / buf_target as f64) * 100.0).clamp(0.0, 100.0)
+            } else if total > 0.0 {
+                (prog / total) * 100.0
+            } else {
+                0.0
+            };
             let mbps = v
                 .pointer("/live/download_speed/mbps")
                 .and_then(|x| x.as_f64())
@@ -357,9 +390,20 @@ async fn h_stream_status(State(state): State<Arc<AppState>>) -> impl IntoRespons
                 .pointer("/live/snapshot/peer_stats/live")
                 .and_then(|x| x.as_u64())
                 .unwrap_or(0);
+            let status_txt = if buffering {
+                format!(
+                    "Pre-buffering sequentially ({:.1} / {:.1} MB)",
+                    buf_got as f64 / 1_048_576.0,
+                    buf_target as f64 / 1_048_576.0
+                )
+            } else if pct > 2.0 {
+                "Streaming sequentially".to_string()
+            } else {
+                "Buffering sequentially...".to_string()
+            };
             Json(json!({
                 "active": true,
-                "status": if pct > 2.0 { "Streaming" } else { "Buffering..." },
+                "status": status_txt,
                 "progress": pct,
                 "downloadRate": (mbps * 125_000.0) as u64,
                 "peers": peers,
@@ -399,22 +443,29 @@ async fn h_play(State(state): State<Arc<AppState>>, Json(req): Json<PlayReq>) ->
         .into_response();
     }
 
+    let my_gen = state.stream_gen.fetch_add(1, Ordering::SeqCst) + 1;
     if let (Some(api), Some(old_id)) = (inner.rqbit_api.clone(), inner.active_id.take()) {
         let _ = api.api_torrent_action_delete(TorrentIdOrHash::Id(old_id)).await;
     }
     inner.active_magnet.clear();
     inner.active_stream_url.clear();
+    inner.buffering = false;
+    inner.buffer_got = 0;
+    inner.buffer_target = 0;
 
     let (api, rq_port) = match ensure_rqbit(&mut inner, &settings.download_dir).await {
         Ok(v) => v,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     };
+    drop(inner);
 
+    // Add PAUSED first so librqbit resolves metadata without downloading random pieces/files
     let added = match api
         .api_add_torrent(
             AddTorrent::from_url(req.magnet.trim()),
             Some(AddTorrentOptions {
                 overwrite: true,
+                paused: true,
                 ..Default::default()
             }),
         )
@@ -427,6 +478,10 @@ async fn h_play(State(state): State<Arc<AppState>>, Json(req): Json<PlayReq>) ->
     let Some(id) = added.id else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "torrent id missing").into_response();
     };
+    if state.stream_gen.load(Ordering::SeqCst) != my_gen {
+        let _ = api.api_torrent_action_delete(TorrentIdOrHash::Id(id)).await;
+        return (StatusCode::CONFLICT, "stream cancelled").into_response();
+    }
 
     let files = added.details.files.unwrap_or_default();
     let pref = req.preferred_file.replace('\\', "/").to_lowercase();
@@ -457,14 +512,60 @@ async fn h_play(State(state): State<Arc<AppState>>, Json(req): Json<PlayReq>) ->
     let mut only = HashSet::new();
     only.insert(chosen_idx);
     let _ = api.api_torrent_action_update_only_files(TorrentIdOrHash::Id(id), &only).await;
+    let _ = api.api_torrent_action_start(TorrentIdOrHash::Id(id)).await;
 
     let stream_url = format!("http://127.0.0.1:{rq_port}/torrents/{id}/stream/{chosen_idx}");
-    inner.active_id = Some(id);
-    inner.active_file_idx = chosen_idx;
-    inner.active_title = req.title.clone();
-    inner.active_magnet = req.magnet.trim().to_string();
-    inner.active_stream_url = stream_url.clone();
-    drop(inner);
+    let target = if best_len > 0 { best_len.min(PREBUFFER_TARGET_BYTES) } else { PREBUFFER_TARGET_BYTES };
+    {
+        let mut inner = state.engine.lock().await;
+        if state.stream_gen.load(Ordering::SeqCst) != my_gen {
+            drop(inner);
+            let _ = api.api_torrent_action_delete(TorrentIdOrHash::Id(id)).await;
+            return (StatusCode::CONFLICT, "stream cancelled").into_response();
+        }
+        inner.active_id = Some(id);
+        inner.active_file_idx = chosen_idx;
+        inner.active_title = req.title.clone();
+        inner.active_magnet = req.magnet.trim().to_string();
+        inner.active_stream_url = stream_url.clone();
+        inner.buffering = true;
+        inner.buffer_got = 0;
+        inner.buffer_target = target;
+    }
+
+    // Sequentially pre-buffer the first ~2 MB from byte 0 so pieces 0, 1, 2... download in order
+    if let Ok(mut pre) = api.api_stream(TorrentIdOrHash::Id(id), chosen_idx).await {
+        let mut got: u64 = 0;
+        let mut buf = vec![0u8; 64 * 1024];
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while got < target && Instant::now() < deadline {
+            if state.stream_gen.load(Ordering::SeqCst) != my_gen {
+                drop(pre);
+                let _ = api.api_torrent_action_delete(TorrentIdOrHash::Id(id)).await;
+                return (StatusCode::CONFLICT, "stream cancelled").into_response();
+            }
+            let remain = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(200));
+            match tokio::time::timeout(remain.min(Duration::from_secs(2)), pre.read(&mut buf)).await {
+                Ok(Ok(0)) | Ok(Err(_)) => break,
+                Ok(Ok(n)) => {
+                    got += n as u64;
+                    let mut inner = state.engine.lock().await;
+                    inner.buffer_got = got;
+                }
+                Err(_) => {}
+            }
+        }
+        drop(pre);
+    }
+
+    {
+        let mut inner = state.engine.lock().await;
+        if state.stream_gen.load(Ordering::SeqCst) != my_gen {
+            return (StatusCode::CONFLICT, "stream cancelled").into_response();
+        }
+        inner.buffering = false;
+    }
+
     if req.player != "internal" {
         if !launch_player(&req.player, &stream_url, &req.title, &settings) {
             return (
@@ -487,6 +588,7 @@ fn main() {
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let state = Arc::new(AppState {
         engine: Mutex::new(EngineInner::default()),
+        stream_gen: Arc::new(AtomicU64::new(0)),
     });
 
     let listener = rt

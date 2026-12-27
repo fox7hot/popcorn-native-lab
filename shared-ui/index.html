@@ -3,22 +3,23 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Popcorn Native</title>
+  <title>Popcorn Time</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <span class="brand-dot"></span>
-      <span id="app-name">Popcorn Native</span>
+      <span class="brand-wordmark">Popcorn<span>Time</span></span>
+      <span id="app-name" class="sr-only">Popcorn Native</span>
       <span id="engine-badge" class="badge">loading</span>
     </div>
 
     <nav class="tabs">
       <button class="tab active" data-tab="movies">Movies</button>
-      <button class="tab" data-tab="series">Series</button>
+      <button class="tab" data-tab="series">TV Series</button>
       <button class="tab" data-tab="anime">Anime</button>
-      <button class="tab" data-tab="bookmarks">Bookmarks</button>
+      <button class="tab" data-tab="bookmarks">Favorites</button>
       <button class="tab" data-tab="watched">Watched</button>
       <button class="tab" data-tab="torrents">Torrents</button>
     </nav>
@@ -31,13 +32,16 @@
         <option value="rating">Top Rated</option>
       </select>
       <form id="catalog-search-form" class="pill-form">
-        <input id="catalog-search" type="text" placeholder="Search catalog..." autocomplete="off">
+        <svg class="field-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input id="catalog-search" type="text" placeholder="Search..." autocomplete="off">
       </form>
       <form id="torrent-search-form" class="pill-form torrent-pill">
-        <span class="magnet-glyph" title="Direct Torrent Search">&#x1F9F2;</span>
+        <svg class="field-icon magnet-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m6 15-4-4 6.75-6.77a7.79 7.79 0 0 1 11 11L13 22l-4-4 6.39-6.36a2.14 2.14 0 0 0-3-3L6 15"/><path d="m5 8 4 4"/><path d="m12 15 4 4"/></svg>
         <input id="torrent-search" type="text" placeholder="Torrents..." autocomplete="off">
       </form>
-      <button id="settings-btn" class="icon-btn" title="Settings">&#9881;</button>
+      <button id="settings-btn" class="icon-btn" title="Settings" aria-label="Settings">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      </button>
     </div>
   </header>
 
@@ -66,31 +70,38 @@
     </div>
   </main>
 
-  <!-- Detail Modal -->
-  <div id="detail-modal" class="modal hidden">
+  <!-- Full-Page Popcorn Time Detail View -->
+  <div id="detail-modal" class="modal detail-page hidden">
     <div class="modal-backdrop"></div>
-    <div class="modal-card">
-      <button class="modal-close" id="detail-close">&times;</button>
+    <div class="modal-card detail-card">
       <div id="detail-hero" class="detail-hero"></div>
-      <div class="detail-body">
-        <img id="detail-poster" class="detail-poster" alt="">
-        <div class="detail-info">
-          <h2 id="detail-title"></h2>
-          <div id="detail-meta" class="meta-row"></div>
-          <p id="detail-overview" class="overview"></p>
+      <button class="modal-close" id="detail-close" title="Back">&times;</button>
+      <div class="detail-scroll">
+        <div class="detail-body">
+          <img id="detail-poster" class="detail-poster" alt="">
+          <div class="detail-info">
+            <h2 id="detail-title"></h2>
+            <div id="detail-meta" class="meta-row"></div>
+            <p id="detail-overview" class="overview"></p>
 
-          <div class="action-row">
-            <select id="player-select" title="Choose video player"></select>
-            <select id="quality-select" title="Choose quality"></select>
-            <button id="watch-btn" class="btn primary">Watch Now</button>
-            <button id="bookmark-btn" class="btn">Bookmark</button>
-            <button id="watched-btn" class="btn">Mark Watched</button>
-            <button id="more-torrents-btn" class="btn ghost">More Streams</button>
+            <div class="action-row">
+              <button id="watch-btn" class="btn primary watch-cta">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+                Watch Now
+              </button>
+              <select id="quality-select" title="Choose quality"></select>
+              <select id="player-select" title="Choose video player"></select>
+              <button id="bookmark-btn" class="btn">Favorite</button>
+              <button id="watched-btn" class="btn">Mark Watched</button>
+              <button id="more-torrents-btn" class="btn ghost">More Streams</button>
+            </div>
           </div>
+        </div>
 
+        <div class="detail-lower">
           <div id="series-picker" class="series-picker hidden">
             <div class="season-row">
-              <label for="season-select">Season</label>
+              <span class="section-label">Episodes</span>
               <select id="season-select"></select>
             </div>
             <div id="episode-list" class="episode-list"></div>
@@ -150,7 +161,10 @@
   <!-- Live Stream Status Bar -->
   <div id="stream-bar" class="stream-bar hidden">
     <div class="stream-info">
-      <strong id="stream-title">Buffering...</strong>
+      <div class="stream-title-row">
+        <span class="seq-badge">SEQ</span>
+        <strong id="stream-title">Buffering...</strong>
+      </div>
       <span id="stream-stats" class="muted">Connecting to peers...</span>
     </div>
     <div class="stream-progress-wrap">

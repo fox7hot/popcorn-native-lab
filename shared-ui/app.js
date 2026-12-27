@@ -321,8 +321,11 @@
       var flag = isWatched(item) ? '<div class="card-flag">WATCHED</div>' : (isBookmarked(item) ? '<div class="card-flag">SAVED</div>' : '');
       var rating = item.rating ? '<div class="card-rating">&#9733; ' + esc(item.rating) + '</div>' : '';
       return '<div class="card" data-idx="' + idx + '">' +
-        flag + rating +
-        (item.poster ? '<img loading="lazy" src="' + esc(item.poster) + '" alt="">' : '<img alt="">') +
+        '<div class="card-poster-wrap">' +
+          flag + rating +
+          (item.poster ? '<img loading="lazy" src="' + esc(item.poster) + '" alt="">' : '<img alt="">') +
+          '<div class="card-play-overlay"><div class="card-play-circle"><svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></div></div>' +
+        '</div>' +
         '<div class="card-meta">' +
           '<div class="card-title">' + esc(item.title) + '</div>' +
           '<div class="card-sub">' + esc(item.year || '') + (item.isAnime ? ' · Anime' : '') + '</div>' +
@@ -419,7 +422,7 @@
   function updateDetailButtons() {
     var item = state.detail;
     if (!item) return;
-    $('bookmark-btn').textContent = isBookmarked(item) ? 'Bookmarked' : 'Bookmark';
+    $('bookmark-btn').textContent = isBookmarked(item) ? 'Favorited' : 'Favorite';
     $('watched-btn').textContent = isWatched(item) ? 'Watched' : 'Mark Watched';
   }
 
@@ -612,8 +615,9 @@
     state.activeTitle = title || 'Stream';
     $('stream-bar').classList.remove('hidden');
     $('stream-title').textContent = state.activeTitle;
-    $('stream-stats').textContent = 'Starting torrent & waiting for metadata...';
+    $('stream-stats').textContent = 'Starting torrent sequentially & waiting for metadata...';
     $('stream-progress').style.width = '2%';
+    startStatusPolling();
 
     try {
       var res = await apiPost('/api/play', {
@@ -855,6 +859,14 @@
         }
       } catch (e) {
         $('settings-msg').textContent = 'Error: ' + e.message;
+      }
+    });
+
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') {
+        if (!$('player-overlay').classList.contains('hidden')) stopPlayback();
+        else if (!$('settings-modal').classList.contains('hidden')) $('settings-modal').classList.add('hidden');
+        else if (!$('detail-modal').classList.contains('hidden')) $('detail-modal').classList.add('hidden');
       }
     });
 
