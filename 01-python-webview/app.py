@@ -267,8 +267,7 @@ class TorrentStreamer:
         prios[chosen_idx] = 7
         h.prioritize_files(prios)
 
-        req = files.map_file(chosen_idx, 0, min(files.file_size(chosen_idx), max(1, info.piece_length())))
-        first_piece = req.piece
+        first_piece = files.file_offset(chosen_idx) // max(1, info.piece_length())
         num_pieces = info.num_pieces()
         for p in range(first_piece, min(num_pieces, first_piece + 12)):
             h.piece_priority(p, 7)

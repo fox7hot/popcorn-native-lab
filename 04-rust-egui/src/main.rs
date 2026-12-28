@@ -7,7 +7,7 @@ use eframe::egui::{
 };
 use librqbit::api::{Api, TorrentIdOrHash};
 use librqbit::http_api::{HttpApi, HttpApiOptions};
-use librqbit::{AddTorrent, AddTorrentOptions, Session};
+use librqbit::{AddTorrent, AddTorrentOptions, DhtSessionConfig, Session, SessionOptions};
 use librqbit_dualstack_sockets::TcpListener as RqTcpListener;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1160,12 +1160,27 @@ impl PopcornEguiApp {
                     PathBuf::from(dl_dir.trim())
                 };
                 let _ = std::fs::create_dir_all(&out_dir);
-                let session = match Session::new(out_dir).await {
+                let mut opts = SessionOptions::default();
+                opts.dht = Some(DhtSessionConfig {
+                    bootstrap_addrs: None,
+                    port: None,
+                    persistence: None,
+                });
+                opts.persistence = None;
+                let session = match Session::new_with_opts(out_dir.clone(), opts).await {
                     Ok(s) => s,
-                    Err(e) => {
-                        let _ = tx.send(AppEvent::StreamError { stream_id: my_gen, err: e.to_string() });
-                        ctx.request_repaint();
-                        return;
+                    Err(_) => {
+                        let mut fallback = SessionOptions::default();
+                        fallback.dht = None;
+                        fallback.persistence = None;
+                        match Session::new_with_opts(out_dir, fallback).await {
+                            Ok(s) => s,
+                            Err(e) => {
+                                let _ = tx.send(AppEvent::StreamError { stream_id: my_gen, err: e.to_string() });
+                                ctx.request_repaint();
+                                return;
+                            }
+                        }
                     }
                 };
                 let api = Api::new(session, None, None);

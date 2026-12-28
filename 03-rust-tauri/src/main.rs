@@ -9,7 +9,7 @@ use axum::{
 };
 use librqbit::api::{Api, TorrentIdOrHash};
 use librqbit::http_api::{HttpApi, HttpApiOptions};
-use librqbit::{AddTorrent, AddTorrentOptions, Session};
+use librqbit::{AddTorrent, AddTorrentOptions, DhtSessionConfig, Session, SessionOptions};
 use librqbit_dualstack_sockets::TcpListener as RqTcpListener;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -284,9 +284,24 @@ async fn ensure_rqbit(inner: &mut EngineInner, download_dir: &str) -> Result<(Ap
     };
     let _ = std::fs::create_dir_all(&out_dir);
 
-    let session = Session::new(out_dir)
-        .await
-        .map_err(|e| format!("Failed to start librqbit session: {e}"))?;
+    let mut opts = SessionOptions::default();
+    opts.dht = Some(DhtSessionConfig {
+        bootstrap_addrs: None,
+        port: None,
+        persistence: None,
+    });
+    opts.persistence = None;
+    let session = match Session::new_with_opts(out_dir.clone(), opts).await {
+        Ok(s) => s,
+        Err(_) => {
+            let mut fallback = SessionOptions::default();
+            fallback.dht = None;
+            fallback.persistence = None;
+            Session::new_with_opts(out_dir, fallback)
+                .await
+                .map_err(|e| format!("Failed to start librqbit session: {e}"))?
+        }
+    };
     let api = Api::new(session, None, None);
     let http_api = HttpApi::new(
         api.clone(),
