@@ -525,6 +525,8 @@ def start_server() -> int:
 
 
 def main():
+    # Avoid Windows WPAD proxy auto-detection stalling WebView2 on 127.0.0.1
+    os.environ.setdefault("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--no-proxy-server")
     port = start_server()
     url = f"http://127.0.0.1:{port}/"
     if "--headless-test" in sys.argv:

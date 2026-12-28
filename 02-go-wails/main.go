@@ -465,6 +465,10 @@ func startLocalServer(ss *StreamState) (int, error) {
 }
 
 func main() {
+	// Avoid Windows WPAD proxy auto-detection stalling WebView2 on 127.0.0.1
+	if os.Getenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") == "" {
+		_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--no-proxy-server")
+	}
 	ss := &StreamState{}
 	port, err := startLocalServer(ss)
 	if err != nil {

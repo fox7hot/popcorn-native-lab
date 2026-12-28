@@ -585,6 +585,12 @@ async fn h_play(State(state): State<Arc<AppState>>, Json(req): Json<PlayReq>) ->
 }
 
 fn main() {
+    // Avoid Windows WPAD proxy auto-detection stalling WebView2 on 127.0.0.1
+    if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
+        unsafe {
+            std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--no-proxy-server");
+        }
+    }
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let state = Arc::new(AppState {
         engine: Mutex::new(EngineInner::default()),
