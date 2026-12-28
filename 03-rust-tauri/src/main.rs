@@ -474,31 +474,26 @@ async fn h_play(State(state): State<Arc<AppState>>, Json(req): Json<PlayReq>) ->
     };
     drop(inner);
 
-    // Add PAUSED first so librqbit resolves metadata without downloading random pieces/files
-    let added = match api
+    // Step 1: Resolve metadata with list_only so zero pieces/extra files are downloaded
+    let listed = match api
         .api_add_torrent(
             AddTorrent::from_url(req.magnet.trim()),
             Some(AddTorrentOptions {
                 overwrite: true,
-                paused: true,
+                list_only: true,
                 ..Default::default()
             }),
         )
         .await
     {
         Ok(a) => a,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("add_torrent failed: {e}")).into_response(),
-    };
-
-    let Some(id) = added.id else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "torrent id missing").into_response();
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("metadata failed: {e}")).into_response(),
     };
     if state.stream_gen.load(Ordering::SeqCst) != my_gen {
-        let _ = api.api_torrent_action_delete(TorrentIdOrHash::Id(id)).await;
         return (StatusCode::CONFLICT, "stream cancelled").into_response();
     }
 
-    let files = added.details.files.unwrap_or_default();
+    let files = listed.details.files.unwrap_or_default();
     let pref = req.preferred_file.replace('\\', "/").to_lowercase();
     let mut chosen_idx = 0usize;
     let mut best_len = 0u64;
@@ -524,10 +519,32 @@ async fn h_play(State(state): State<Arc<AppState>>, Json(req): Json<PlayReq>) ->
         }
     }
 
-    let mut only = HashSet::new();
-    only.insert(chosen_idx);
-    let _ = api.api_torrent_action_update_only_files(TorrentIdOrHash::Id(id), &only).await;
-    let _ = api.api_torrent_action_start(TorrentIdOrHash::Id(id)).await;
+    // Step 2: Add LIVE immediately filtered to ONLY the target video file
+    // (avoids librqbit v9.1.0 paused+unpause bug where state can stay "paused")
+    let added = match api
+        .api_add_torrent(
+            AddTorrent::from_url(req.magnet.trim()),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                paused: false,
+                only_files: Some(vec![chosen_idx]),
+                initial_peers: listed.seen_peers,
+                ..Default::default()
+            }),
+        )
+        .await
+    {
+        Ok(a) => a,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("add_torrent failed: {e}")).into_response(),
+    };
+
+    let Some(id) = added.id else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "torrent id missing").into_response();
+    };
+    if state.stream_gen.load(Ordering::SeqCst) != my_gen {
+        let _ = api.api_torrent_action_delete(TorrentIdOrHash::Id(id)).await;
+        return (StatusCode::CONFLICT, "stream cancelled").into_response();
+    }
 
     let stream_url = format!("http://127.0.0.1:{rq_port}/torrents/{id}/stream/{chosen_idx}");
     let target = if best_len > 0 { best_len.min(PREBUFFER_TARGET_BYTES) } else { PREBUFFER_TARGET_BYTES };

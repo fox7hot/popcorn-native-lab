@@ -1204,13 +1204,13 @@ impl PopcornEguiApp {
                 return;
             }
 
-            // Add PAUSED first so librqbit never downloads random pieces or extra files
-            let added = match api
+            // Step 1: Resolve metadata with list_only so zero extra files/pieces download
+            let listed = match api
                 .api_add_torrent(
                     AddTorrent::from_url(&magnet),
                     Some(AddTorrentOptions {
                         overwrite: true,
-                        paused: true,
+                        list_only: true,
                         ..Default::default()
                     }),
                 )
@@ -1224,19 +1224,12 @@ impl PopcornEguiApp {
                 }
             };
 
-            let Some(id) = added.id else {
-                let _ = tx.send(AppEvent::StreamError { stream_id: my_gen, err: "Missing torrent id".into() });
-                ctx.request_repaint();
-                return;
-            };
-
             if stream_gen.load(Ordering::SeqCst) != my_gen {
-                let _ = api.api_torrent_action_delete(TorrentIdOrHash::Id(id)).await;
                 return;
             }
 
             // Pick ONLY the single target video file
-            let files = added.details.files.unwrap_or_default();
+            let files = listed.details.files.unwrap_or_default();
             let pref = preferred_file.replace('\\', "/").to_lowercase();
             let mut chosen = 0usize;
             let mut best_len = 0u64;
@@ -1262,16 +1255,41 @@ impl PopcornEguiApp {
                 }
             }
 
-            let mut only = HashSet::new();
-            only.insert(chosen);
-            let _ = api.api_torrent_action_update_only_files(TorrentIdOrHash::Id(id), &only).await;
+            // Step 2: Add LIVE filtered to ONLY the target video file
+            // (avoids librqbit v9.1.0 paused+unpause bug where state stays "paused")
+            let added = match api
+                .api_add_torrent(
+                    AddTorrent::from_url(&magnet),
+                    Some(AddTorrentOptions {
+                        overwrite: true,
+                        paused: false,
+                        only_files: Some(vec![chosen]),
+                        initial_peers: listed.seen_peers,
+                        ..Default::default()
+                    }),
+                )
+                .await
+            {
+                Ok(a) => a,
+                Err(e) => {
+                    let _ = tx.send(AppEvent::StreamError { stream_id: my_gen, err: e.to_string() });
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+
+            let Some(id) = added.id else {
+                let _ = tx.send(AppEvent::StreamError { stream_id: my_gen, err: "Missing torrent id".into() });
+                ctx.request_repaint();
+                return;
+            };
+
             let url = format!("http://127.0.0.1:{port}/torrents/{id}/stream/{chosen}");
             let _ = tx.send(AppEvent::StreamAttached { stream_id: my_gen, torrent_id: id, url: url.clone() });
             ctx.request_repaint();
 
-            // Start torrent and open a sequential FileStream from byte 0 so librqbit
-            // immediately prioritizes pieces 0, 1, 2... (32 MB sequential lookahead)
-            let _ = api.api_torrent_action_start(TorrentIdOrHash::Id(id)).await;
+            // Open a sequential FileStream from byte 0 so librqbit immediately
+            // prioritizes pieces 0, 1, 2... (32 MB sequential lookahead)
 
             let target = if best_len > 0 { best_len.min(PREBUFFER_TARGET_BYTES) } else { PREBUFFER_TARGET_BYTES };
             if let Ok(mut pre) = api.api_stream(TorrentIdOrHash::Id(id), chosen).await {
