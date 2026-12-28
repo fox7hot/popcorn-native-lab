@@ -40,8 +40,13 @@
     streamPoll: null,
     activeStreamUrl: '',
     activeMagnet: '',
-    activeTitle: ''
+    activeTitle: '',
+    previewStream: null,
+    previewTitle: ''
   };
+
+  var ytsShotsCache = {};
+  var EYE_SVG = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';
 
   var extIdCache = new Map();
 
@@ -403,7 +408,10 @@
     }
     box.innerHTML = state.detailStreams.map(function (s, idx) {
       return '<div class="t-row">' +
-        '<div class="t-name" title="' + esc(s.title) + '">' + esc(s.title) + '</div>' +
+        '<div class="t-name-wrap">' +
+          '<div class="t-name" title="' + esc(s.title) + '">' + esc(s.title) + '</div>' +
+        '</div>' +
+        '<button class="eye-btn" data-eye-idx="' + idx + '" title="Preview picture quality" aria-label="Preview picture quality">' + EYE_SVG + '</button>' +
         '<div class="muted">' + esc(s.provider) + '</div>' +
         '<div>' + esc(s.quality) + '</div>' +
         '<div class="t-seeds">&#9650; ' + s.seeds + '</div>' +
@@ -411,12 +419,157 @@
         '<button class="btn small primary" data-stream-idx="' + idx + '">Play</button>' +
       '</div>';
     }).join('');
+    box.querySelectorAll('button[data-eye-idx]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var s = state.detailStreams[parseInt(btn.dataset.eyeIdx, 10)];
+        openPreview(s, state.detail.title + (state.selectedEpisode ? ' S' + state.selectedEpisode.season + 'E' + state.selectedEpisode.episode : ''), state.detail.imdb_id);
+      });
+    });
     box.querySelectorAll('button[data-stream-idx]').forEach(function (btn) {
       btn.addEventListener('click', function () {
         var s = state.detailStreams[parseInt(btn.dataset.streamIdx, 10)];
         startPlayback(s.magnet, state.detail.title + (state.selectedEpisode ? ' S' + state.selectedEpisode.season + 'E' + state.selectedEpisode.episode : ''), s.file);
       });
     });
+  }
+
+  function parseReleaseSpecs(s) {
+    var txt = ((s && s.title) || '') + ' ' + ((s && s.file) || '');
+    var low = txt.toLowerCase();
+    var pills = [];
+    pills.push({ text: (s && s.quality) || detectQuality('', txt), cls: 'accent' });
+
+    var isCam = /\b(hdcam|camrip|cam|hdts|telesync|\bts\b|telecine|\btc\b|scr|dvdscr)\b/.test(low);
+    var source = '';
+    if (/\bremux\b/.test(low)) source = 'REMUX';
+    else if (/\bblu[\s._-]?ray|bdrip|brrip\b/.test(low)) source = 'BluRay';
+    else if (/\bweb[\s._-]?dl\b/.test(low)) source = 'WEB-DL';
+    else if (/\bweb[\s._-]?rip\b/.test(low)) source = 'WEBRip';
+    else if (/\bhdtv\b/.test(low)) source = 'HDTV';
+    else if (/\bhdcam|camrip|cam\b/.test(low)) source = 'HDCAM / CAM';
+    else if (/\bhdts|telesync|\bts\b\b/.test(low)) source = 'Telesync (TS)';
+    if (source) pills.push({ text: source, cls: isCam ? 'warn' : 'good' });
+
+    if (/\b(dolby[\s._-]?vision|dovi|\bdv\b)\b/.test(low)) pills.push({ text: 'Dolby Vision', cls: 'accent' });
+    if (/\bhdr10\+\b/.test(low)) pills.push({ text: 'HDR10+', cls: 'accent' });
+    else if (/\bhdr10|\bhdr\b/.test(low)) pills.push({ text: 'HDR', cls: 'accent' });
+    if (/\b10[\s._-]?bit\b/.test(low)) pills.push({ text: '10-bit', cls: '' });
+
+    if (/\b(hevc|x265|h\.?265)\b/.test(low)) pills.push({ text: 'HEVC / x265', cls: '' });
+    else if (/\bav1\b/.test(low)) pills.push({ text: 'AV1', cls: '' });
+    else if (/\b(x264|h\.?264|avc)\b/.test(low)) pills.push({ text: 'H.264 / x264', cls: '' });
+
+    if (/\batmos\b/.test(low)) pills.push({ text: 'Atmos', cls: '' });
+    else if (/\btruehd\b/.test(low)) pills.push({ text: 'TrueHD', cls: '' });
+    else if (/\bdts[\s._-]?hd\b/.test(low)) pills.push({ text: 'DTS-HD', cls: '' });
+    else if (/\b(eac3|ddp5\.?1|dd\+)\b/.test(low)) pills.push({ text: 'EAC3 5.1', cls: '' });
+    else if (/\baac\b/.test(low)) pills.push({ text: 'AAC', cls: '' });
+
+    if (s && s.size) pills.push({ text: s.size, cls: '' });
+    if (s && s.seeds !== undefined) pills.push({ text: '▲ ' + s.seeds + ' seeds', cls: s.seeds > 10 ? 'good' : '' });
+    if (s && s.provider) pills.push({ text: s.provider, cls: '' });
+
+    var verdict = null;
+    if (isCam) verdict = { cls: 'warn', text: 'Warning: Camera / Telesync release — likely dark, shaky theater picture quality.' };
+    else if (source === 'REMUX' || source === 'BluRay' || source === 'WEB-DL') verdict = { cls: 'good', text: 'Clean digital/disc source (' + source + '). Capture live frames below to inspect this exact encode.' };
+    return { pills: pills, verdict: verdict };
+  }
+
+  async function fetchYtsScreenshots(imdbId) {
+    if (!imdbId) return [];
+    if (ytsShotsCache[imdbId]) return ytsShotsCache[imdbId];
+    try {
+      var list = await fetchJson('https://yts.pw/api/v2/list_movies.json?query_term=' + encodeURIComponent(imdbId) + '&limit=3');
+      var m = ((list.data && list.data.movies) || []).find(function (x) { return x.imdb_code === imdbId; });
+      if (!m || !m.id) return [];
+      var det = await fetchJson('https://yts.pw/api/v2/movie_details.json?movie_id=' + m.id + '&with_images=true');
+      var mv = (det.data && det.data.movie) || {};
+      var shots = [mv.large_screenshot_image1, mv.large_screenshot_image2, mv.large_screenshot_image3].filter(Boolean);
+      ytsShotsCache[imdbId] = shots;
+      return shots;
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function renderPreviewImages(container, urls) {
+    container.innerHTML = urls.map(function (u) {
+      return '<img src="' + esc(u) + '" alt="Release preview frame" loading="lazy">';
+    }).join('');
+    container.querySelectorAll('img').forEach(function (img) {
+      img.addEventListener('click', function () {
+        $('lightbox-img').src = img.src;
+        $('lightbox').classList.remove('hidden');
+      });
+    });
+  }
+
+  async function openPreview(stream, playTitle, imdbId) {
+    if (!stream) return;
+    state.previewStream = stream;
+    state.previewTitle = playTitle || stream.title;
+    $('preview-title').textContent = stream.title || state.previewTitle;
+    var specs = parseReleaseSpecs(stream);
+    var vEl = $('preview-verdict');
+    if (specs.verdict) {
+      vEl.textContent = specs.verdict.text;
+      vEl.className = 'preview-verdict ' + specs.verdict.cls;
+    } else {
+      vEl.className = 'preview-verdict hidden';
+    }
+    $('preview-specs').innerHTML = specs.pills.map(function (p) {
+      return '<span class="spec-pill ' + p.cls + '">' + esc(p.text) + '</span>';
+    }).join('');
+
+    $('preview-live-grid').innerHTML = '';
+    $('preview-live-status').innerHTML = 'Click <b>Capture Live Frames</b> to pull 3 real frames directly from this exact torrent (~10–25s).';
+    $('preview-capture-btn').disabled = false;
+    $('preview-ref-section').classList.add('hidden');
+    $('preview-ref-grid').innerHTML = '';
+    $('preview-modal').classList.remove('hidden');
+
+    // Auto-fetch YTS screenshots for movies when IMDb ID is known
+    var targetImdb = imdbId || '';
+    if (!targetImdb && /tt\d{7,}/i.test(stream.title || '')) {
+      targetImdb = (stream.title.match(/tt\d{7,}/i) || [''])[0];
+    }
+    if (targetImdb) {
+      var shots = await fetchYtsScreenshots(targetImdb);
+      if (shots.length && state.previewStream === stream) {
+        var isYts = /yts/i.test(stream.provider || '');
+        $('preview-ref-label').textContent = isYts
+          ? 'Actual YTS Release Screenshots (click to zoom)'
+          : 'Reference YTS Screenshots for this Movie (use Live Capture above for this exact release)';
+        $('preview-ref-section').classList.remove('hidden');
+        renderPreviewImages($('preview-ref-grid'), shots);
+      }
+    }
+  }
+
+  async function captureLivePreview() {
+    var stream = state.previewStream;
+    if (!stream || !stream.magnet) return;
+    $('preview-capture-btn').disabled = true;
+    $('preview-live-grid').innerHTML = '';
+    $('preview-live-status').textContent = 'Connecting to torrent and capturing 3 real frames via VLC...';
+    try {
+      var res = await apiPost('/api/preview', {
+        magnet: stream.magnet,
+        preferredFile: stream.file || ''
+      });
+      if (state.previewStream !== stream) return;
+      if (Array.isArray(res.frames) && res.frames.length > 0) {
+        $('preview-live-status').textContent = 'Captured ' + res.frames.length + ' real frame(s) from this exact release (' + (res.fileName || 'video') + '). Click any image to zoom.';
+        renderPreviewImages($('preview-live-grid'), res.frames);
+      } else {
+        $('preview-live-status').textContent = res.error || 'No frames could be captured (torrent may have few seeders or VLC is unavailable).';
+      }
+    } catch (err) {
+      if (state.previewStream !== stream) return;
+      $('preview-live-status').textContent = 'Live capture unavailable on this build: ' + err.message;
+    } finally {
+      $('preview-capture-btn').disabled = false;
+    }
   }
 
   function updateDetailButtons() {
@@ -593,7 +746,10 @@
     }
     box.innerHTML = unique.map(function (s, idx) {
       return '<div class="t-row">' +
-        '<div class="t-name" title="' + esc(s.title) + '">' + esc(s.title) + '</div>' +
+        '<div class="t-name-wrap">' +
+          '<div class="t-name" title="' + esc(s.title) + '">' + esc(s.title) + '</div>' +
+        '</div>' +
+        '<button class="eye-btn" data-teye-idx="' + idx + '" title="Preview picture quality" aria-label="Preview picture quality">' + EYE_SVG + '</button>' +
         '<div class="muted">' + esc(s.provider) + '</div>' +
         '<div>' + esc(s.quality) + '</div>' +
         '<div class="t-seeds">&#9650; ' + s.seeds + '</div>' +
@@ -601,6 +757,12 @@
         '<button class="btn small primary" data-tidx="' + idx + '">Play</button>' +
       '</div>';
     }).join('');
+    box.querySelectorAll('button[data-teye-idx]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var s = unique[parseInt(btn.dataset.teyeIdx, 10)];
+        openPreview(s, s.title, '');
+      });
+    });
     box.querySelectorAll('button[data-tidx]').forEach(function (btn) {
       btn.addEventListener('click', function () {
         var s = unique[parseInt(btn.dataset.tidx, 10)];
@@ -771,6 +933,25 @@
 
     $('detail-close').addEventListener('click', function () { $('detail-modal').classList.add('hidden'); });
     $('detail-modal').querySelector('.modal-backdrop').addEventListener('click', function () { $('detail-modal').classList.add('hidden'); });
+    $('quality-eye-btn').addEventListener('click', function () {
+      var q = $('quality-select').value;
+      var chosen = state.detailStreams.find(function (s) { return s.quality === q; }) || state.detailStreams[0];
+      if (chosen && state.detail) {
+        openPreview(chosen, state.detail.title + (state.selectedEpisode ? ' S' + state.selectedEpisode.season + 'E' + state.selectedEpisode.episode : ''), state.detail.imdb_id);
+      }
+    });
+    $('preview-close').addEventListener('click', function () { $('preview-modal').classList.add('hidden'); state.previewStream = null; });
+    $('preview-modal').querySelector('.modal-backdrop').addEventListener('click', function () { $('preview-modal').classList.add('hidden'); state.previewStream = null; });
+    $('preview-capture-btn').addEventListener('click', captureLivePreview);
+    $('preview-watch-btn').addEventListener('click', function () {
+      var s = state.previewStream;
+      if (s) {
+        $('preview-modal').classList.add('hidden');
+        startPlayback(s.magnet, state.previewTitle || s.title, s.file);
+      }
+    });
+    $('lightbox').addEventListener('click', function () { $('lightbox').classList.add('hidden'); });
+
     $('watch-btn').addEventListener('click', function () {
       var q = $('quality-select').value;
       var chosen = state.detailStreams.find(function (s) { return s.quality === q; }) || state.detailStreams[0];
@@ -864,7 +1045,9 @@
 
     document.addEventListener('keydown', function (e) {
       if (e.key === 'Escape') {
-        if (!$('player-overlay').classList.contains('hidden')) stopPlayback();
+        if (!$('lightbox').classList.contains('hidden')) $('lightbox').classList.add('hidden');
+        else if (!$('preview-modal').classList.contains('hidden')) { $('preview-modal').classList.add('hidden'); state.previewStream = null; }
+        else if (!$('player-overlay').classList.contains('hidden')) stopPlayback();
         else if (!$('settings-modal').classList.contains('hidden')) $('settings-modal').classList.add('hidden');
         else if (!$('detail-modal').classList.contains('hidden')) $('detail-modal').classList.add('hidden');
       }

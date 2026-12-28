@@ -14,6 +14,7 @@ use librqbit_dualstack_sockets::TcpListener as RqTcpListener;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -24,6 +25,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
 
 const PREBUFFER_TARGET_BYTES: u64 = 2 * 1024 * 1024;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const INDEX_HTML: &str = include_str!("../../shared-ui/index.html");
 const STYLES_CSS: &str = include_str!("../../shared-ui/styles.css");
@@ -360,6 +362,277 @@ async fn h_post_state(Json(st): Json<UserState>) -> impl IntoResponse {
     Json(st)
 }
 
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewReq {
+    magnet: String,
+    #[serde(default)]
+    preferred_file: String,
+}
+
+fn find_vlc_path(settings: &Settings) -> Option<String> {
+    detect_players(settings)
+        .into_iter()
+        .find(|p| p.id == "vlc" && !p.path.is_empty())
+        .map(|p| p.path)
+}
+
+fn capture_frames_with_vlc(vlc_path: &str, stream_url: &str, snap_dir: &Path) -> Vec<String> {
+    let _ = std::fs::remove_dir_all(snap_dir);
+    let _ = std::fs::create_dir_all(snap_dir);
+    let snap_dir_str = snap_dir.to_string_lossy().into_owned();
+
+    let mut child = match Command::new(vlc_path)
+        .args([
+            "-I",
+            "dummy",
+            "--dummy-quiet",
+            "--no-audio",
+            "--avcodec-hw=none",
+            "--video-filter=scene",
+            "--vout=dummy",
+            "--scene-format=png",
+            "--scene-ratio=30",
+            "--scene-width=640",
+            "--scene-prefix=q",
+            &format!("--scene-path={snap_dir_str}"),
+            "--run-time=9",
+            "--network-caching=2500",
+            stream_url,
+            "vlc://quit",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return vec![],
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    let mut pngs: Vec<(String, PathBuf, u64)> = std::fs::read_dir(snap_dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".png") {
+                let len = e.metadata().ok()?.len();
+                Some((name, p, len))
+            } else {
+                None
+            }
+        })
+        .collect();
+    pngs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // Skip tiny black/intro frames (>12 KB preferred) and pick up to 3 evenly spaced frames
+    let non_black: Vec<(String, PathBuf, u64)> = pngs.iter().cloned().filter(|x| x.2 > 12_000).collect();
+    let pool = if non_black.len() >= 3 {
+        non_black
+    } else if !non_black.is_empty() {
+        non_black
+    } else {
+        pngs
+    };
+
+    let mut chosen: Vec<&(String, PathBuf, u64)> = Vec::new();
+    if pool.len() <= 3 {
+        for item in &pool {
+            chosen.push(item);
+        }
+    } else {
+        let start = pool.len() / 3;
+        let last = pool.len() - 1;
+        let mid = (start + last) / 2;
+        chosen.push(&pool[start]);
+        chosen.push(&pool[mid]);
+        chosen.push(&pool[last]);
+    }
+
+    let mut frames = Vec::new();
+    for (_, path, _) in chosen {
+        if let Ok(bytes) = std::fs::read(path) {
+            frames.push(format!("data:image/png;base64,{}", base64_encode(&bytes)));
+        }
+    }
+    let _ = std::fs::remove_dir_all(snap_dir);
+    frames
+}
+
+async fn h_preview(State(state): State<Arc<AppState>>, Json(req): Json<PreviewReq>) -> impl IntoResponse {
+    if req.magnet.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, "missing magnet").into_response();
+    }
+    let settings = load_settings();
+    let Some(vlc_path) = find_vlc_path(&settings) else {
+        return Json(json!({
+            "ok": true,
+            "frames": [],
+            "error": "VLC is required for live frame capture from torrents."
+        }))
+        .into_response();
+    };
+
+    let mut inner = state.engine.lock().await;
+    let (api, rq_port) = match ensure_rqbit(&mut inner, &settings.download_dir).await {
+        Ok(v) => v,
+        Err(e) => {
+            return Json(json!({ "ok": false, "frames": [], "error": e })).into_response();
+        }
+    };
+
+    // Reuse already-active stream URL if previewing the currently playing torrent
+    let reuse_url = if inner.active_id.is_some()
+        && !inner.active_stream_url.is_empty()
+        && inner.active_magnet == req.magnet.trim()
+    {
+        Some((inner.active_stream_url.clone(), inner.active_title.clone()))
+    } else {
+        None
+    };
+    drop(inner);
+
+    let (stream_url, file_name, temp_id) = if let Some((u, t)) = reuse_url {
+        (u, t, None)
+    } else {
+        let listed = match api
+            .api_add_torrent(
+                AddTorrent::from_url(req.magnet.trim()),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    list_only: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+        {
+            Ok(a) => a,
+            Err(e) => {
+                return Json(json!({
+                    "ok": true,
+                    "frames": [],
+                    "error": format!("Metadata fetch failed: {e}")
+                }))
+                .into_response();
+            }
+        };
+        let files = listed.details.files.unwrap_or_default();
+        let pref = req.preferred_file.replace('\\', "/").to_lowercase();
+        let mut chosen_idx = 0usize;
+        let mut best_len = 0u64;
+        let mut matched = false;
+        let mut chosen_name = String::new();
+        for (i, f) in files.iter().enumerate() {
+            let norm = f.name.replace('\\', "/").to_lowercase();
+            if !pref.is_empty() && norm.ends_with(&pref) {
+                chosen_idx = i;
+                chosen_name = f.name.clone();
+                matched = true;
+                break;
+            }
+            if VIDEO_EXTS.iter().any(|e| norm.ends_with(e)) && f.length > best_len {
+                chosen_idx = i;
+                best_len = f.length;
+                chosen_name = f.name.clone();
+            }
+        }
+        if !matched && best_len == 0 {
+            for (i, f) in files.iter().enumerate() {
+                if f.length > best_len {
+                    chosen_idx = i;
+                    best_len = f.length;
+                    chosen_name = f.name.clone();
+                }
+            }
+        }
+
+        let added = match api
+            .api_add_torrent(
+                AddTorrent::from_url(req.magnet.trim()),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    paused: false,
+                    only_files: Some(vec![chosen_idx]),
+                    initial_peers: listed.seen_peers,
+                    ..Default::default()
+                }),
+            )
+            .await
+        {
+            Ok(a) => a,
+            Err(e) => {
+                return Json(json!({
+                    "ok": true,
+                    "frames": [],
+                    "error": format!("Failed to start preview torrent: {e}")
+                }))
+                .into_response();
+            }
+        };
+        let Some(id) = added.id else {
+            return Json(json!({ "ok": true, "frames": [], "error": "Missing torrent id" })).into_response();
+        };
+        (
+            format!("http://127.0.0.1:{rq_port}/torrents/{id}/stream/{chosen_idx}"),
+            chosen_name,
+            Some(id),
+        )
+    };
+
+    let snap_dir = std::env::temp_dir().join(format!(
+        "PopcornPreview_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+    ));
+    let su = stream_url.clone();
+    let frames = tokio::task::spawn_blocking(move || capture_frames_with_vlc(&vlc_path, &su, &snap_dir))
+        .await
+        .unwrap_or_default();
+
+    if let Some(tid) = temp_id {
+        let _ = api.api_torrent_action_delete(TorrentIdOrHash::Id(tid)).await;
+    }
+
+    Json(json!({
+        "ok": true,
+        "frames": frames,
+        "fileName": file_name,
+        "error": if frames.is_empty() { "No frames captured — torrent may have too few seeders or timed out." } else { "" }
+    }))
+    .into_response()
+}
+
 async fn h_stop(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     state.stream_gen.fetch_add(1, Ordering::SeqCst);
     let mut inner = state.engine.lock().await;
@@ -420,7 +693,7 @@ async fn h_stream_status(State(state): State<Arc<AppState>>) -> impl IntoRespons
                 "active": true,
                 "status": status_txt,
                 "progress": pct,
-                "downloadRate": (mbps * 125_000.0) as u64,
+                "downloadRate": (mbps * 1_048_576.0) as u64,
                 "peers": peers,
                 "title": title
             }))
@@ -643,6 +916,7 @@ fn main() {
         .route("/api/players", get(h_players))
         .route("/api/state", get(h_get_state).post(h_post_state))
         .route("/api/play", post(h_play))
+        .route("/api/preview", post(h_preview))
         .route("/api/stop", post(h_stop))
         .route("/api/stream-status", get(h_stream_status))
         .with_state(state);

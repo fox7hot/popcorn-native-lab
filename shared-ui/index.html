@@ -90,6 +90,9 @@
                 Watch Now
               </button>
               <select id="quality-select" title="Choose quality"></select>
+              <button id="quality-eye-btn" class="icon-btn eye-btn" title="Preview picture quality" aria-label="Preview picture quality">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+              </button>
               <select id="player-select" title="Choose video player"></select>
               <button id="bookmark-btn" class="btn">Favorite</button>
               <button id="watched-btn" class="btn">Mark Watched</button>
@@ -126,6 +129,49 @@
     <div id="player-hint" class="player-hint">
       If a 4K/HEVC/AC3 stream has no video or audio in the built-in player, click <b>Open in External Player</b> (VLC/mpv).
     </div>
+  </div>
+
+  <!-- Picture Quality Preview Modal -->
+  <div id="preview-modal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-card preview-card">
+      <button class="modal-close" id="preview-close" title="Close">&times;</button>
+      <div class="preview-body">
+        <div class="preview-head">
+          <h3 id="preview-title">Picture Quality Preview</h3>
+          <div id="preview-verdict" class="preview-verdict hidden"></div>
+          <div id="preview-specs" class="preview-specs"></div>
+        </div>
+
+        <div class="preview-section">
+          <div class="preview-section-head">
+            <span class="section-label">Live Frame Capture (This Exact Torrent)</span>
+            <button id="preview-capture-btn" class="btn small primary">Capture Live Frames</button>
+          </div>
+          <div id="preview-live-status" class="muted">Click <b>Capture Live Frames</b> to pull 3 real frames directly from this release (~10–20s).</div>
+          <div id="preview-live-grid" class="preview-grid"></div>
+        </div>
+
+        <div id="preview-ref-section" class="preview-section hidden">
+          <div class="preview-section-head">
+            <span id="preview-ref-label" class="section-label">Release Screenshots</span>
+          </div>
+          <div id="preview-ref-grid" class="preview-grid"></div>
+        </div>
+
+        <div class="preview-footer">
+          <button id="preview-watch-btn" class="btn primary watch-cta">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+            Watch This Stream
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Full-size Image Lightbox -->
+  <div id="lightbox" class="lightbox hidden">
+    <img id="lightbox-img" alt="Preview frame">
   </div>
 
   <!-- Settings Modal -->
