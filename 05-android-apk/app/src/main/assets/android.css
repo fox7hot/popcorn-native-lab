@@ -93,6 +93,7 @@ input:focus {
     gap: 6px;
     font-size: 12px;
   }
+  .t-date { text-align: left; }
   .stream-bar {
     flex-wrap: wrap;
     gap: 8px;

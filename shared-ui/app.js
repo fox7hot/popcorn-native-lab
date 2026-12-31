@@ -1,9 +1,11 @@
 'use strict';
 
 (function () {
-  var TMDB_BASE = 'https://api.themoviedb.org/3';
+  var TMDB_BASES = ['https://api.tmdb.org/3', 'https://api.themoviedb.org/3'];
   var TMDB_IMG = 'https://image.tmdb.org/t/p';
   var CINEMETA_BASE = 'https://v3-cinemeta.strem.io';
+  var YTS_BASES = ['https://movies-api.accel.li', 'https://yts.pw'];
+  var EZTV_BASES = ['https://eztv.li', 'https://eztvx.to'];
   var DEFAULT_TRACKERS = [
     'udp://tracker.opentrackr.org:1337/announce',
     'udp://open.stealth.si:80/announce',
@@ -36,6 +38,9 @@
     },
     detail: null,
     detailStreams: [],
+    streamsSort: 'recommended',
+    torrentResults: [],
+    torrentSort: 'seeds',
     selectedEpisode: null,
     streamPoll: null,
     activeStreamUrl: '',
@@ -64,6 +69,72 @@
     if (b >= 1073741824) return (b / 1073741824).toFixed(2) + ' GB';
     if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MB';
     return Math.round(b / 1024) + ' KB';
+  }
+
+  function parseUnixDate(val) {
+    if (val === undefined || val === null || val === '') return 0;
+    if (typeof val === 'number') {
+      if (!isFinite(val) || val <= 0) return 0;
+      return val > 1e12 ? Math.floor(val / 1000) : Math.floor(val);
+    }
+    var s = String(val).trim();
+    if (/^\d+$/.test(s)) {
+      var n = parseInt(s, 10);
+      return n > 1e12 ? Math.floor(n / 1000) : (n > 0 ? n : 0);
+    }
+    var ms = Date.parse(s.replace(' ', 'T') + (/Z|[+-]\d\d:?\d\d$/.test(s) ? '' : ''));
+    if (isNaN(ms)) ms = Date.parse(s);
+    return (!isNaN(ms) && ms > 0) ? Math.floor(ms / 1000) : 0;
+  }
+
+  function formatUploaded(unixSec) {
+    var ts = Number(unixSec) || 0;
+    if (ts <= 0) return '—';
+    var diff = Math.floor(Date.now() / 1000) - ts;
+    if (diff < 0) diff = 0;
+    if (diff < 3600) return Math.max(1, Math.floor(diff / 60)) + 'm ago';
+    if (diff < 172800) return Math.floor(diff / 3600) + 'h ago';
+    if (diff < 2592000) return Math.floor(diff / 86400) + 'd ago';
+    if (diff < 31536000) return Math.floor(diff / 2592000) + 'mo ago';
+    var d = new Date(ts * 1000);
+    return d.getUTCFullYear() + '-' + String(d.getUTCMonth() + 1).padStart(2, '0') + '-' + String(d.getUTCDate()).padStart(2, '0');
+  }
+
+  function fullDateTitle(unixSec) {
+    var ts = Number(unixSec) || 0;
+    if (ts <= 0) return 'Upload date not provided by source';
+    return 'Uploaded ' + new Date(ts * 1000).toLocaleString();
+  }
+
+  function sortStreamsList(list, mode) {
+    var copy = (list || []).slice();
+    if (mode === 'newest') {
+      copy.sort(function (a, b) {
+        var ta = Number(a.uploadedAt) || 0;
+        var tb = Number(b.uploadedAt) || 0;
+        if (ta > 0 && tb <= 0) return -1;
+        if (tb > 0 && ta <= 0) return 1;
+        return (tb - ta) || ((b.seeds || 0) - (a.seeds || 0));
+      });
+    } else if (mode === 'oldest') {
+      copy.sort(function (a, b) {
+        var ta = Number(a.uploadedAt) || 0;
+        var tb = Number(b.uploadedAt) || 0;
+        if (ta > 0 && tb <= 0) return -1;
+        if (tb > 0 && ta <= 0) return 1;
+        return (ta - tb) || ((b.seeds || 0) - (a.seeds || 0));
+      });
+    } else if (mode === 'seeds') {
+      copy.sort(function (a, b) {
+        return ((b.seeds || 0) - (a.seeds || 0)) || ((b.uploadedAt || 0) - (a.uploadedAt || 0));
+      });
+    } else {
+      copy.sort(function (a, b) {
+        return ((b.score !== undefined ? b.score : (b.seeds || 0)) - (a.score !== undefined ? a.score : (a.seeds || 0))) ||
+          ((b.seeds || 0) - (a.seeds || 0));
+      });
+    }
+    return copy;
   }
 
   function todayISO(offsetDays) {
@@ -106,6 +177,42 @@
     var res = await fetch(url);
     if (!res.ok) throw new Error('HTTP ' + res.status);
     return await res.json();
+  }
+
+  async function fetchTmdbJson(pathAndQuery) {
+    var lastErr = null;
+    for (var i = 0; i < TMDB_BASES.length; i++) {
+      try {
+        return await fetchJson(TMDB_BASES[i] + pathAndQuery);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr || new Error('TMDB unreachable');
+  }
+
+  async function fetchYtsJson(pathAndQuery) {
+    var lastErr = null;
+    for (var i = 0; i < YTS_BASES.length; i++) {
+      try {
+        return await fetchJson(YTS_BASES[i] + pathAndQuery);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr || new Error('YTS unreachable');
+  }
+
+  async function fetchEztvJson(pathAndQuery) {
+    var lastErr = null;
+    for (var i = 0; i < EZTV_BASES.length; i++) {
+      try {
+        return await fetchJson(EZTV_BASES[i] + pathAndQuery);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr || new Error('EZTV unreachable');
   }
 
   function torrentioBase() {
@@ -181,6 +288,7 @@
         size: filesize,
         file: /\.(mkv|mp4|m4v|avi|mov|wmv|webm)$/i.test(filename) ? filename : '',
         magnet: buildMagnet(s.infoHash, filename || displayTitle, s.sources),
+        uploadedAt: 0,
         score: score
       });
     }
@@ -197,8 +305,8 @@
   async function fetchTmdbExternalIds(kind, tmdbId) {
     var key = kind + ':' + tmdbId;
     if (extIdCache.has(key)) return extIdCache.get(key);
-    var url = TMDB_BASE + '/' + kind + '/' + tmdbId + '/external_ids?api_key=' + encodeURIComponent(state.settings.tmdbKey);
-    var data = await fetchJson(url);
+    var path = '/' + kind + '/' + tmdbId + '/external_ids?api_key=' + encodeURIComponent(state.settings.tmdbKey);
+    var data = await fetchTmdbJson(path);
     var out = { imdb_id: data.imdb_id || '', tvdb_id: data.tvdb_id ? String(data.tvdb_id) : '' };
     extIdCache.set(key, out);
     return out;
@@ -232,44 +340,44 @@
 
     if (state.tab === 'movies') {
       if (state.query) {
-        url = TMDB_BASE + '/search/movie?api_key=' + apiKey + '&include_adult=false&page=' + page + '&query=' + encodeURIComponent(state.query);
+        url = '/search/movie?api_key=' + apiKey + '&include_adult=false&page=' + page + '&query=' + encodeURIComponent(state.query);
       } else if (state.sort === 'trending') {
-        url = TMDB_BASE + '/trending/movie/week?api_key=' + apiKey + '&page=' + page;
+        url = '/trending/movie/week?api_key=' + apiKey + '&page=' + page;
       } else if (state.sort === 'latest') {
-        url = TMDB_BASE + '/discover/movie?api_key=' + apiKey + '&include_adult=false&page=' + page + '&sort_by=primary_release_date.desc&primary_release_date.lte=' + today + '&vote_count.gte=2';
+        url = '/discover/movie?api_key=' + apiKey + '&include_adult=false&page=' + page + '&sort_by=primary_release_date.desc&primary_release_date.lte=' + today + '&vote_count.gte=2';
       } else if (state.sort === 'rating') {
-        url = TMDB_BASE + '/discover/movie?api_key=' + apiKey + '&include_adult=false&page=' + page + '&sort_by=vote_average.desc&vote_count.gte=200';
+        url = '/discover/movie?api_key=' + apiKey + '&include_adult=false&page=' + page + '&sort_by=vote_average.desc&vote_count.gte=200';
       } else {
-        url = TMDB_BASE + '/discover/movie?api_key=' + apiKey + '&include_adult=false&page=' + page + '&sort_by=popularity.desc&vote_count.gte=10';
+        url = '/discover/movie?api_key=' + apiKey + '&include_adult=false&page=' + page + '&sort_by=popularity.desc&vote_count.gte=10';
       }
     } else if (state.tab === 'series') {
       if (state.query) {
-        url = TMDB_BASE + '/search/tv?api_key=' + apiKey + '&include_adult=false&page=' + page + '&query=' + encodeURIComponent(state.query);
+        url = '/search/tv?api_key=' + apiKey + '&include_adult=false&page=' + page + '&query=' + encodeURIComponent(state.query);
       } else if (state.sort === 'trending') {
-        url = TMDB_BASE + '/trending/tv/week?api_key=' + apiKey + '&page=' + page;
+        url = '/trending/tv/week?api_key=' + apiKey + '&page=' + page;
       } else if (state.sort === 'latest') {
-        url = TMDB_BASE + '/discover/tv?api_key=' + apiKey + '&include_adult=false&page=' + page + '&sort_by=popularity.desc&air_date.gte=' + todayISO(-30) + '&air_date.lte=' + today;
+        url = '/discover/tv?api_key=' + apiKey + '&include_adult=false&page=' + page + '&sort_by=popularity.desc&air_date.gte=' + todayISO(-30) + '&air_date.lte=' + today;
       } else if (state.sort === 'rating') {
-        url = TMDB_BASE + '/discover/tv?api_key=' + apiKey + '&include_adult=false&page=' + page + '&sort_by=vote_average.desc&vote_count.gte=200';
+        url = '/discover/tv?api_key=' + apiKey + '&include_adult=false&page=' + page + '&sort_by=vote_average.desc&vote_count.gte=200';
       } else {
-        url = TMDB_BASE + '/discover/tv?api_key=' + apiKey + '&include_adult=false&page=' + page + '&sort_by=popularity.desc&vote_count.gte=10';
+        url = '/discover/tv?api_key=' + apiKey + '&include_adult=false&page=' + page + '&sort_by=popularity.desc&vote_count.gte=10';
       }
     } else if (state.tab === 'anime') {
       if (state.query) {
-        url = TMDB_BASE + '/search/tv?api_key=' + apiKey + '&include_adult=false&page=' + page + '&query=' + encodeURIComponent(state.query);
+        url = '/search/tv?api_key=' + apiKey + '&include_adult=false&page=' + page + '&query=' + encodeURIComponent(state.query);
       } else if (state.sort === 'trending') {
-        url = TMDB_BASE + '/discover/tv?api_key=' + apiKey + '&with_genres=16&with_original_language=ja&page=' + page + '&sort_by=popularity.desc&air_date.gte=' + todayISO(-180) + '&air_date.lte=' + today;
+        url = '/discover/tv?api_key=' + apiKey + '&with_genres=16&with_original_language=ja&page=' + page + '&sort_by=popularity.desc&air_date.gte=' + todayISO(-180) + '&air_date.lte=' + today;
       } else if (state.sort === 'latest') {
-        url = TMDB_BASE + '/discover/tv?api_key=' + apiKey + '&with_genres=16&with_original_language=ja&page=' + page + '&sort_by=popularity.desc&air_date.gte=' + todayISO(-45) + '&air_date.lte=' + today;
+        url = '/discover/tv?api_key=' + apiKey + '&with_genres=16&with_original_language=ja&page=' + page + '&sort_by=popularity.desc&air_date.gte=' + todayISO(-45) + '&air_date.lte=' + today;
       } else if (state.sort === 'rating') {
-        url = TMDB_BASE + '/discover/tv?api_key=' + apiKey + '&with_genres=16&with_original_language=ja&page=' + page + '&sort_by=vote_average.desc&vote_count.gte=200';
+        url = '/discover/tv?api_key=' + apiKey + '&with_genres=16&with_original_language=ja&page=' + page + '&sort_by=vote_average.desc&vote_count.gte=200';
       } else {
-        url = TMDB_BASE + '/discover/tv?api_key=' + apiKey + '&with_genres=16&with_original_language=ja&page=' + page + '&sort_by=popularity.desc&vote_count.gte=40';
+        url = '/discover/tv?api_key=' + apiKey + '&with_genres=16&with_original_language=ja&page=' + page + '&sort_by=popularity.desc&vote_count.gte=40';
       }
     }
 
     try {
-      var data = await fetchJson(url);
+      var data = await fetchTmdbJson(url);
       var raw = Array.isArray(data.results) ? data.results : [];
       if (state.tab === 'anime' && state.query) {
         var ja = raw.filter(function (x) { return Array.isArray(x.genre_ids) && x.genre_ids.indexOf(16) !== -1 && x.original_language === 'ja'; });
@@ -352,13 +460,14 @@
       if (parsed.length > 0) return parsed;
     } catch (e) {}
     try {
-      var yts = await fetchJson('https://yts.pw/api/v2/list_movies.json?query_term=' + encodeURIComponent(imdbId) + '&limit=5');
+      var yts = await fetchYtsJson('/api/v2/list_movies.json?query_term=' + encodeURIComponent(imdbId) + '&limit=5');
       var m = ((yts.data && yts.data.movies) || []).find(function (x) { return x.imdb_code === imdbId; });
       if (m && Array.isArray(m.torrents)) {
         return m.torrents.map(function (t) {
           var q = t.quality === '3D' ? '1080p' : t.quality;
           var title = m.title_english + ' (' + m.year + ') [' + q + ' ' + (t.type || 'WEB') + ']';
-          return { title: title, provider: 'YTS', quality: q, seeds: t.seeds || 0, size: t.size || '', file: '', magnet: buildMagnet(t.hash, title, []) };
+          var ts = parseUnixDate(t.date_uploaded_unix || t.date_uploaded);
+          return { title: title, provider: 'YTS', quality: q, seeds: t.seeds || 0, size: t.size || '', file: '', magnet: buildMagnet(t.hash, title, []), uploadedAt: ts, score: t.seeds || 0 };
         }).sort(function (a, b) { return b.seeds - a.seeds; });
       }
     } catch (e) {}
@@ -374,11 +483,12 @@
     var numId = String(imdbId).replace(/^tt/i, '');
     if (/^\d+$/.test(numId)) {
       try {
-        var ez = await fetchJson('https://eztvx.to/api/get-torrents?imdb_id=' + numId + '&limit=100&page=1');
+        var ez = await fetchEztvJson('/api/get-torrents?imdb_id=' + numId + '&limit=100&page=1');
         return ((ez.torrents) || []).filter(function (r) {
           return String(r.season) === String(season) && String(r.episode) === String(episode);
         }).map(function (r) {
-          return { title: r.title, provider: 'EZTV', quality: detectQuality('', r.title), seeds: parseInt(r.seeds, 10) || 0, size: formatBytes(r.size_bytes), file: '', magnet: r.magnet_url };
+          var seeds = parseInt(r.seeds, 10) || 0;
+          return { title: r.title, provider: 'EZTV', quality: detectQuality('', r.title), seeds: seeds, size: formatBytes(r.size_bytes), file: '', magnet: r.magnet_url, uploadedAt: parseUnixDate(r.date_released_unix), score: seeds };
         }).sort(function (a, b) { return b.seeds - a.seeds; });
       } catch (e) {}
     }
@@ -402,11 +512,16 @@
 
   function renderMoreStreams() {
     var box = $('more-streams');
+    var note = $('streams-date-note');
     if (state.detailStreams.length === 0) {
+      if (note) note.classList.add('hidden');
       box.innerHTML = '<div class="muted">No streams available yet.</div>';
       return;
     }
-    box.innerHTML = state.detailStreams.map(function (s, idx) {
+    var hasDates = state.detailStreams.some(function (s) { return (Number(s.uploadedAt) || 0) > 0; });
+    if (note) note.classList.toggle('hidden', hasDates);
+    var sorted = sortStreamsList(state.detailStreams, state.streamsSort);
+    box.innerHTML = sorted.map(function (s, idx) {
       return '<div class="t-row">' +
         '<div class="t-name-wrap">' +
           '<div class="t-name" title="' + esc(s.title) + '">' + esc(s.title) + '</div>' +
@@ -416,18 +531,19 @@
         '<div>' + esc(s.quality) + '</div>' +
         '<div class="t-seeds">&#9650; ' + s.seeds + '</div>' +
         '<div class="muted">' + esc(s.size) + '</div>' +
+        '<div class="muted t-date" title="' + esc(fullDateTitle(s.uploadedAt)) + '">' + esc(formatUploaded(s.uploadedAt)) + '</div>' +
         '<button class="btn small primary" data-stream-idx="' + idx + '">Play</button>' +
       '</div>';
     }).join('');
     box.querySelectorAll('button[data-eye-idx]').forEach(function (btn) {
       btn.addEventListener('click', function () {
-        var s = state.detailStreams[parseInt(btn.dataset.eyeIdx, 10)];
+        var s = sorted[parseInt(btn.dataset.eyeIdx, 10)];
         openPreview(s, state.detail.title + (state.selectedEpisode ? ' S' + state.selectedEpisode.season + 'E' + state.selectedEpisode.episode : ''), state.detail.imdb_id);
       });
     });
     box.querySelectorAll('button[data-stream-idx]').forEach(function (btn) {
       btn.addEventListener('click', function () {
-        var s = state.detailStreams[parseInt(btn.dataset.streamIdx, 10)];
+        var s = sorted[parseInt(btn.dataset.streamIdx, 10)];
         startPlayback(s.magnet, state.detail.title + (state.selectedEpisode ? ' S' + state.selectedEpisode.season + 'E' + state.selectedEpisode.episode : ''), s.file);
       });
     });
@@ -479,10 +595,10 @@
     if (!imdbId) return [];
     if (ytsShotsCache[imdbId]) return ytsShotsCache[imdbId];
     try {
-      var list = await fetchJson('https://yts.pw/api/v2/list_movies.json?query_term=' + encodeURIComponent(imdbId) + '&limit=3');
+      var list = await fetchYtsJson('/api/v2/list_movies.json?query_term=' + encodeURIComponent(imdbId) + '&limit=3');
       var m = ((list.data && list.data.movies) || []).find(function (x) { return x.imdb_code === imdbId; });
       if (!m || !m.id) return [];
-      var det = await fetchJson('https://yts.pw/api/v2/movie_details.json?movie_id=' + m.id + '&with_images=true');
+      var det = await fetchYtsJson('/api/v2/movie_details.json?movie_id=' + m.id + '&with_images=true');
       var mv = (det.data && det.data.movie) || {};
       var shots = [mv.large_screenshot_image1, mv.large_screenshot_image2, mv.large_screenshot_image3].filter(Boolean);
       ytsShotsCache[imdbId] = shots;
@@ -583,7 +699,7 @@
     state.detail = Object.assign({}, item);
     state.selectedEpisode = null;
     $('detail-modal').classList.remove('hidden');
-    $('more-streams').classList.add('hidden');
+    $('more-streams-wrap').classList.add('hidden');
     $('series-picker').classList.add('hidden');
     $('detail-hero').style.backgroundImage = item.backdrop ? 'url("' + item.backdrop + '")' : (item.poster ? 'url("' + item.poster + '")' : 'none');
     $('detail-poster').src = item.poster || '';
@@ -695,19 +811,19 @@
         rows = Array.isArray(rows) ? rows.filter(function (r) { return r && r.id !== '0' && r.info_hash && r.info_hash !== '0000000000000000000000000000000000000000'; }) : [];
       }
       return rows.slice(0, 50).map(function (r) {
-        return { title: r.name, provider: 'TPB API', quality: detectQuality('', r.name), seeds: parseInt(r.seeders, 10) || 0, size: formatBytes(r.size), file: '', magnet: buildMagnet(r.info_hash, r.name, []) };
+        return { title: r.name, provider: 'TPB API', quality: detectQuality('', r.name), seeds: parseInt(r.seeders, 10) || 0, size: formatBytes(r.size), file: '', magnet: buildMagnet(r.info_hash, r.name, []), uploadedAt: parseUnixDate(r.added) };
       });
     })().catch(function () { return []; }));
 
-    // yts.pw
+    // yts (movies-api.accel.li / yts.pw)
     if (category === 'All' || category === 'Movies') {
       tasks.push((async function () {
-        var d = await fetchJson('https://yts.pw/api/v2/list_movies.json?query_term=' + encodeURIComponent(q) + '&limit=12');
+        var d = await fetchYtsJson('/api/v2/list_movies.json?query_term=' + encodeURIComponent(q) + '&limit=12');
         var out = [];
         ((d.data && d.data.movies) || []).forEach(function (m) {
           (m.torrents || []).forEach(function (t) {
             var title = (m.title_english || m.title) + ' (' + m.year + ') [' + t.quality + ' ' + t.type + ']';
-            out.push({ title: title, provider: 'yts.pw', quality: t.quality, seeds: t.seeds || 0, size: t.size || '', file: '', magnet: buildMagnet(t.hash, title, []) });
+            out.push({ title: title, provider: 'YTS', quality: t.quality, seeds: t.seeds || 0, size: t.size || '', file: '', magnet: buildMagnet(t.hash, title, []), uploadedAt: parseUnixDate(t.date_uploaded_unix || t.date_uploaded) });
           });
         });
         return out;
@@ -721,9 +837,10 @@
         var out = [];
         Object.keys(d || {}).slice(0, 10).forEach(function (k) {
           var e = d[k];
+          var ts = parseUnixDate(e && e.release_date);
           ((e && e.downloads) || []).forEach(function (dl) {
             var xl = (dl.magnet || '').match(/[?&]xl=(\d+)/);
-            out.push({ title: '[SubsPlease] ' + e.show + ' - ' + e.episode + ' (' + dl.res + 'p)', provider: 'SubsPlease', quality: dl.res + 'p', seeds: 1, size: xl ? formatBytes(xl[1]) : '', file: '', magnet: dl.magnet });
+            out.push({ title: '[SubsPlease] ' + e.show + ' - ' + e.episode + ' (' + dl.res + 'p)', provider: 'SubsPlease', quality: dl.res + 'p', seeds: 1, size: xl ? formatBytes(xl[1]) : '', file: '', magnet: dl.magnet, uploadedAt: ts });
           });
         });
         return out;
@@ -732,19 +849,23 @@
 
     var all = (await Promise.all(tasks)).reduce(function (a, b) { return a.concat(b); }, []);
     var seen = {};
-    var unique = all.filter(function (x) {
+    state.torrentResults = all.filter(function (x) {
       var k = (x.magnet || '').split('&')[0].toLowerCase();
       if (!k || seen[k]) return false;
       seen[k] = true;
       return true;
-    }).sort(function (a, b) { return b.seeds - a.seeds; });
+    });
+    renderTorrentResults();
+  }
 
+  function renderTorrentResults() {
     var box = $('torrent-results');
-    if (!unique.length) {
+    if (!state.torrentResults.length) {
       box.innerHTML = '<div class="muted" style="padding:16px;">No torrents found.</div>';
       return;
     }
-    box.innerHTML = unique.map(function (s, idx) {
+    var sorted = sortStreamsList(state.torrentResults, state.torrentSort);
+    box.innerHTML = sorted.map(function (s, idx) {
       return '<div class="t-row">' +
         '<div class="t-name-wrap">' +
           '<div class="t-name" title="' + esc(s.title) + '">' + esc(s.title) + '</div>' +
@@ -754,18 +875,19 @@
         '<div>' + esc(s.quality) + '</div>' +
         '<div class="t-seeds">&#9650; ' + s.seeds + '</div>' +
         '<div class="muted">' + esc(s.size) + '</div>' +
+        '<div class="muted t-date" title="' + esc(fullDateTitle(s.uploadedAt)) + '">' + esc(formatUploaded(s.uploadedAt)) + '</div>' +
         '<button class="btn small primary" data-tidx="' + idx + '">Play</button>' +
       '</div>';
     }).join('');
     box.querySelectorAll('button[data-teye-idx]').forEach(function (btn) {
       btn.addEventListener('click', function () {
-        var s = unique[parseInt(btn.dataset.teyeIdx, 10)];
+        var s = sorted[parseInt(btn.dataset.teyeIdx, 10)];
         openPreview(s, s.title, '');
       });
     });
     box.querySelectorAll('button[data-tidx]').forEach(function (btn) {
       btn.addEventListener('click', function () {
-        var s = unique[parseInt(btn.dataset.tidx, 10)];
+        var s = sorted[parseInt(btn.dataset.tidx, 10)];
         startPlayback(s.magnet, s.title, s.file, $('torrent-player-select').value);
       });
     });
@@ -926,6 +1048,14 @@
       var v = $('torrent-page-input').value.trim();
       if (v) startPlayback(v, 'Magnet Stream', '', $('torrent-player-select').value);
     });
+    $('torrent-sort').addEventListener('change', function () {
+      state.torrentSort = $('torrent-sort').value;
+      renderTorrentResults();
+    });
+    $('streams-sort').addEventListener('change', function () {
+      state.streamsSort = $('streams-sort').value;
+      renderMoreStreams();
+    });
     $('load-more-btn').addEventListener('click', function () {
       state.page += 1;
       fetchCatalog(true);
@@ -960,7 +1090,7 @@
       }
     });
     $('more-torrents-btn').addEventListener('click', function () {
-      $('more-streams').classList.toggle('hidden');
+      $('more-streams-wrap').classList.toggle('hidden');
     });
     $('bookmark-btn').addEventListener('click', function () {
       var item = state.detail;

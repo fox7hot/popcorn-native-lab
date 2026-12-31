@@ -28,6 +28,4 @@ Thumbs.db
 settings.json
 state.json
 downloads/
-downloads-v2/
-downloads-v3/
-downloads-v4/
+downloads-v*/

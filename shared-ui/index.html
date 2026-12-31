@@ -60,6 +60,11 @@
         <input id="torrent-page-input" type="text" placeholder="Search apibay / yts.pw / subsplease or paste magnet:..." autocomplete="off">
         <button id="torrent-page-search-btn" class="btn primary">Search</button>
         <button id="torrent-play-magnet-btn" class="btn">Play Magnet</button>
+        <select id="torrent-sort" title="Sort torrents">
+          <option value="seeds">Most Seeds</option>
+          <option value="newest">Newest Uploaded</option>
+          <option value="oldest">Oldest Uploaded</option>
+        </select>
         <select id="torrent-player-select" title="Player"></select>
       </div>
       <div id="torrent-results" class="torrent-table"></div>
@@ -110,7 +115,19 @@
             <div id="episode-list" class="episode-list"></div>
           </div>
 
-          <div id="more-streams" class="torrent-table compact hidden"></div>
+          <div id="more-streams-wrap" class="more-streams-wrap hidden">
+            <div class="streams-toolbar">
+              <span class="section-label">All Streams</span>
+              <span id="streams-date-note" class="muted hidden">Upload dates unavailable from Torrentio (items without dates sort last)</span>
+              <select id="streams-sort" title="Sort streams">
+                <option value="recommended">Recommended</option>
+                <option value="seeds">Most Seeds</option>
+                <option value="newest">Newest Uploaded</option>
+                <option value="oldest">Oldest Uploaded</option>
+              </select>
+            </div>
+            <div id="more-streams" class="torrent-table compact"></div>
+          </div>
         </div>
       </div>
     </div>

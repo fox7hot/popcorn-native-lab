@@ -383,13 +383,29 @@ main {
   gap: 5px;
 }
 .torrent-table.compact {
-  margin-top: 16px;
+  margin-top: 8px;
   max-height: 280px;
   overflow-y: auto;
 }
+.more-streams-wrap {
+  margin-top: 16px;
+}
+.streams-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+.streams-toolbar .section-label {
+  margin-right: 4px;
+}
+.streams-toolbar select {
+  margin-left: auto;
+}
 .t-row {
   display: grid;
-  grid-template-columns: 1fr auto 90px 68px 80px 92px auto;
+  grid-template-columns: 1fr auto 84px 62px 72px 82px 84px auto;
   gap: 10px;
   align-items: center;
   padding: 9px 14px;
@@ -399,6 +415,10 @@ main {
   border-left: 3px solid transparent;
   font-size: 12.5px;
   transition: background 0.14s ease, border-color 0.14s ease;
+}
+.t-date {
+  white-space: nowrap;
+  text-align: right;
 }
 .t-name-wrap {
   display: flex;
